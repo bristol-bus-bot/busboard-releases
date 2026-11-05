@@ -1,0 +1,21 @@
+{
+ "version": 2,
+ "min_version": 0,
+ "files": [
+  {
+   "name": "busboard.py",
+   "size": 43621,
+   "sha256": "a6a776c3c00d30f6324b44b88bf1e78151b86c43956cab02addda0e7c9f4a6ce"
+  },
+  {
+   "name": "logo.py",
+   "size": 3859,
+   "sha256": "ae3d1cf758132f4258a978825b42748855f4d6e34566445143dd4a5201326b91"
+  },
+  {
+   "name": "updater.py",
+   "size": 8607,
+   "sha256": "8adc29c060857af733ce929c34ade762114973801a6282b6f3f99743ea2144e9"
+  }
+ ]
+}

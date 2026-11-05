@@ -1,0 +1,1211 @@
+# Bus departure board for Interstate 75 W + 96x48 panel.
+# Saved on the board as busboard.py; main.py starts it whenever the board gets power.
+# Needs logo.py saved on the board alongside it, and settings from config.py
+# and/or settings.json and wifi.json (see load_settings). With updater.py,
+# boot.py, pubkey.py, ed25519.py and state.json on the board too, it sends status
+# reports and installs signed updates by itself (see updater.py).
+#
+# Data comes from bristolbuses.live (the busbot site):
+#   /api/departures/<stop>            live buses
+#   /api/scheduled-departures/<stop>  the timetable
+#   /api/busbot-posts                 the bot's recent posts
+# plus optional messages from ntfy.sh.
+#
+# Buttons: A = change brightness, B = refresh now / dismiss a message,
+#          hold B for 3 seconds = check for an update now.
+# Demo mode: hold A while pressing RST (or set DEMO_MODE = True in config.py).
+
+import gc
+import json
+import math
+import time
+import machine
+import network
+import rp2
+from interstate75 import Interstate75, SWITCH_A, SWITCH_B
+
+try:
+    import requests
+except ImportError:
+    import urequests as requests
+try:
+    import binascii
+except ImportError:
+    import ubinascii as binascii
+
+import logo
+
+# ---------------------------------------------------------------- settings
+VERSION = 2            # a plain counter: each release is one more than the last
+BOARD_ID = binascii.hexlify(machine.unique_id()).decode()
+
+DEFAULTS = {"WIFI_SSID": None, "WIFI_PASSWORD": None, "STOP_CODE": None,
+            "BASE_URL": "https://bristolbuses.live"}
+
+
+def read_json(name):
+    """A JSON file on the board as a dict, or {} if it's missing or broken."""
+    try:
+        with open(name) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+class Settings:
+    pass
+
+
+def load_settings():
+    """Settings in layers, each overriding the one before:
+    DEFAULTS, an old-style config.py, settings.json (same names as config.py),
+    then wifi.json ({"ssid": ..., "password": ...}, written by setup mode)."""
+    s = dict(DEFAULTS)
+    try:
+        import config as old
+        for k in dir(old):
+            if k.isupper():
+                s[k] = getattr(old, k)
+    except ImportError:
+        pass
+    for k, v in read_json("settings.json").items():
+        if k.isupper():
+            s[k] = v
+    wifi = read_json("wifi.json")
+    if wifi.get("ssid"):
+        s["WIFI_SSID"] = wifi["ssid"]
+        s["WIFI_PASSWORD"] = wifi.get("password", "")
+    out = Settings()
+    for k, v in s.items():
+        setattr(out, k, v)
+    return out
+
+
+config = load_settings()
+print("busboard version", VERSION, "board", BOARD_ID)
+
+
+def updates(name, *args, **kwargs):
+    """Call updater.<name>. A board without updater.py, or any failure in it,
+    never stops the bus times."""
+    try:
+        import updater
+        return getattr(updater, name)(*args, **kwargs)
+    except Exception as e:
+        print("updater", name, "failed:", e)
+        return None
+
+
+HEALTHY_AFTER_S = 600      # running this long clears the crash count (see boot.py)
+last_hour = None           # server clock "YYYY-MM-DD HH" of the last good fetch
+
+REFRESH_SECONDS = getattr(config, "REFRESH_SECONDS", 15)
+# Bot posts go out every 20 minutes or so; checking every 2 minutes, as the
+# website does, is plenty and keeps the bot's API calls down.
+POSTS_CHECK_SECONDS = getattr(config, "POSTS_CHECK_SECONDS", 120)
+MESSAGE_SECONDS = getattr(config, "MESSAGE_SECONDS", 30)          # ntfy messages and bot posts
+SLEEP_ANIMATION_MINUTES = getattr(config, "SLEEP_ANIMATION_MINUTES", 5)
+SHOW_BOT_POSTS = getattr(config, "SHOW_BOT_POSTS", True)
+NTFY_TOPIC = getattr(config, "NTFY_TOPIC", None)
+NTFY_CHECK_SECONDS = getattr(config, "NTFY_CHECK_SECONDS", 15)
+MORNING_SECONDS = 5
+
+# ---------------------------------------------------------------- display
+ORDERS = {
+    "RGB": Interstate75.COLOR_ORDER_RGB, "RBG": Interstate75.COLOR_ORDER_RBG,
+    "GRB": Interstate75.COLOR_ORDER_GRB, "GBR": Interstate75.COLOR_ORDER_GBR,
+    "BRG": Interstate75.COLOR_ORDER_BRG, "BGR": Interstate75.COLOR_ORDER_BGR,
+}
+i75 = Interstate75(display=Interstate75.DISPLAY_INTERSTATE75_96X48,
+                   color_order=ORDERS.get(getattr(config, "COLOR_ORDER", "RGB"),
+                                          Interstate75.COLOR_ORDER_RGB))
+g = i75.display
+W, H = g.get_bounds()
+g.set_font("bitmap6")
+
+BRIGHT_STEPS = [1.0, 0.6, 0.35, 0.15]
+brightness = getattr(config, "BRIGHTNESS", 0.5)
+
+COLOURS = {
+    "amber": (255, 150, 0),
+    "amber_dim": (150, 85, 0),
+    "green": (60, 230, 90),
+    "white": (210, 210, 200),
+    "grey": (60, 60, 60),
+    "red": (255, 40, 30),
+    "blue": (0, 60, 190),
+    "yellow": (255, 200, 0),
+    "cyan": (90, 200, 255),
+    "grey_text": (140, 140, 140),    # secondary text (grey is for lines only)
+    "green_dim": (20, 80, 32),       # unlit live bars, the approach bar's track
+}
+pens = {}
+logo_pens = []
+
+
+def make_pens():
+    global logo_pens
+    for name, (r, gg, b) in COLOURS.items():
+        pens[name] = g.create_pen(int(r * brightness), int(gg * brightness), int(b * brightness))
+    pens["black"] = g.create_pen(0, 0, 0)
+    logo_pens = logo.make_pens(g, brightness)
+
+
+make_pens()
+
+
+def pen(r, gg, b, level=1.0):
+    """A one-off pen, scaled by the brightness setting and a fade level."""
+    k = brightness * level
+    return g.create_pen(int(r * k), int(gg * k), int(b * k))
+
+
+def col(name, level=1.0):
+    """A named colour at a fade level (the ready-made pen when it's full)."""
+    if level >= 1:
+        return pens[name]
+    r, gg, b = COLOURS[name]
+    return pen(r, gg, b, max(0.0, level))
+
+
+def ease(p):
+    """0 -> 1, slow at both ends."""
+    p = max(0.0, min(1.0, p))
+    return p * p * (3 - 2 * p)
+
+
+def text_width(s):
+    return g.measure_text(s, scale=1)
+
+
+def fit(s, max_w):
+    """Trim text until it fits in max_w pixels."""
+    while s and text_width(s) > max_w:
+        s = s[:-1]
+    return s.rstrip()
+
+
+def wrap_lines(s, width):
+    """Split s into lines that fit width pixels in the current font."""
+    lines, cur = [], ""
+    for word in s.split(" "):
+        test = cur + " " + word if cur else word
+        if cur and text_width(test) > width:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = test
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+QUOTES = {"‘": "'", "’": "'", "“": '"', "”": '"',
+          "–": "-", "—": "-", "…": "..."}
+
+
+def clean(s):
+    """Keep only characters the panel's fonts can draw (drops emoji)."""
+    out = []
+    for c in (s or "").replace("\n", " "):
+        c = QUOTES.get(c, c)
+        if c == "£" or 32 <= ord(c[0]) < 127:      # the fonts include a pound sign
+            out.append(c)
+    return " ".join("".join(out).split())
+
+
+# ---------------------------------------------------------------- screens with the logo
+def splash(status, t):
+    """Start-up screen: burning bus, name, and what it's doing."""
+    g.set_pen(pens["black"])
+    g.clear()
+    logo.draw(g, 0, 0, logo_pens, t)
+    g.set_font("bitmap8")
+    g.set_pen(pens["amber"])
+    g.text("Bristol", 40, 6, -1, 1)
+    g.set_pen(pens["white"])
+    g.text("Bus Bot", 40, 16, -1, 1)
+    g.set_font("bitmap6")
+    g.set_pen(pens["grey"])
+    g.line(40, 27, W - 2, 27)
+    g.set_pen(pens["cyan"])
+    g.text(status + "." * ((t // 400) % 4), 40, 31, W - 42, 1)
+    i75.update()
+
+
+def error_screen(title, reason, t):
+    """Something's wrong: burning bus, flashing title, the reason, and at the
+    bottom "retrying" taking turns with the version and board ID (for the owner)."""
+    g.set_pen(pens["black"])
+    g.clear()
+    logo.draw(g, 0, 0, logo_pens, t)
+    g.set_font("bitmap8")
+    if (t // 500) % 2 == 0:
+        g.set_pen(pens["red"])
+        g.text(title, 40, 4, -1, 1)
+    g.set_font("bitmap6")
+    g.set_pen(pens["white"])
+    g.text(reason[:40], 40, 16, W - 42, 1)
+    g.set_pen(pens["grey_text"])
+    g.text("retrying" if (t // 3000) % 2 == 0 else short_id(), 40, 41, -1, 1)
+    i75.update()
+
+
+def short_id():
+    """'v1 3f9a2c': the version and the end of the board ID, short enough for the panel."""
+    return "v%d %s" % (VERSION, BOARD_ID[-6:])
+
+
+def morning_screen(t):
+    """Waking up: the flames brighten like a sunrise."""
+    level = min(1.0, 0.15 + t / 2500)
+    g.set_pen(pens["black"])
+    g.clear()
+    logo.draw(g, 0, 0, logo.make_pens(g, brightness * level), t)
+    g.set_font("bitmap8")
+    g.set_pen(pen(255, 150, 0, level))
+    g.text("Good", 40, 6, -1, 1)
+    g.set_pen(pen(210, 210, 200, level))
+    g.text("morning!", 40, 16, -1, 1)
+    g.set_font("bitmap6")
+    g.set_pen(pens["grey"])
+    g.line(40, 27, W - 2, 27)
+    g.set_pen(pens["cyan"])
+    g.text("Bus times" + "." * ((t // 400) % 4), 40, 31, W - 42, 1)
+    i75.update()
+
+
+def draw_z(x, y, size, p):
+    g.set_pen(p)
+    g.line(x, y, x + size - 1, y)
+    g.line(x + size - 1, y, x, y + size - 1)
+    g.line(x, y + size - 1, x + size - 1, y + size - 1)
+
+
+def sleep_screen(t, total_ms):
+    """Bedtime: dim logo with Zs drifting up, fading out at the end."""
+    left = total_ms - t
+    fade = 1.0 if left > 10000 else max(0.0, left / 10000)
+    g.set_pen(pens["black"])
+    g.clear()
+    logo.draw(g, 6, 0, logo.make_pens(g, brightness * 0.45 * fade), t // 4)
+    for k in range(3):                               # three Zs, a second apart
+        p = ((t + k * 1000) % 3000) / 3000           # 0 -> 1 over each Z's life
+        size = 4 + int(p * 5)
+        x = int(40 + p * 34 + math.sin(p * 6.3) * 3)
+        y = int(16 - p * 15)
+        draw_z(x, y, size, pen(140, 180, 255, (1 - p) * fade))
+    g.set_font("bitmap6")
+    g.set_pen(pen(140, 140, 140, fade))
+    end = to_minutes(getattr(config, "NIGHT_END", 6)) or 0
+    wake = "%02d:%02d" % (end // 60, end % 60)
+    for i, msg in enumerate(("back at", wake)):
+        g.text(msg, W - text_width(msg) - 2, 33 + i * 8, -1, 1)
+    i75.update()
+
+
+def blank():
+    g.set_pen(pens["black"])
+    g.clear()
+    i75.update()
+
+
+# ---------------------------------------------------------------- messages (ntfy) and bot posts
+PAGE_LINES = 4         # lines of bitmap8 on a page of a message or post
+PAGE_MIN_MS = 4000     # shortest time a page stays up
+PAGE_SLIDE_MS = 220    # the next page slides up over this long
+
+
+def make_pages(text, extra=None):
+    """Word-wrap text in bitmap8 and cut it into pages of PAGE_LINES.
+    extra is one more (bitmap6) line for the end, e.g. the web address."""
+    g.set_font("bitmap8")
+    lines = [(s, False) for s in wrap_lines(text, W - 2)]
+    if extra:
+        lines.append((extra, True))
+    return [lines[i:i + PAGE_LINES] for i in range(0, len(lines), PAGE_LINES)] or [[]]
+
+
+def page_at(pages, t, total_ms):
+    """Which page to show t ms in, and how far it still has to slide up."""
+    per = max(PAGE_MIN_MS, total_ms // len(pages))
+    i = min(len(pages) - 1, max(0, t) // per)
+    into = t - i * per
+    slide = 0
+    if i > 0 and into < PAGE_SLIDE_MS:
+        slide = int(PAGE_LINES * 9 * (1 - ease(into / PAGE_SLIDE_MS)))
+    return i, slide
+
+
+def has_number(word):
+    for c in word:
+        if "0" <= c <= "9" or c == "£":
+            return True
+    return False
+
+
+def page_text(page, x, y, colour, emphasis):
+    """Draw one page of lines. With emphasis, words holding numbers or £ go amber."""
+    for i, (line, small) in enumerate(page):
+        ly = y + i * 9
+        if small:
+            g.set_font("bitmap6")
+            g.set_pen(pens["amber"])
+            g.text(line, x, ly + 1, -1, 1)
+            g.set_font("bitmap8")
+            continue
+        if not emphasis:
+            g.set_pen(pens[colour])
+            g.text(line, x, ly, -1, 1)
+            continue
+        cx = x
+        for word in line.split(" "):
+            g.set_pen(pens["amber"] if has_number(word) else pens[colour])
+            g.text(word, cx, ly, -1, 1)
+            cx += text_width(word + " ") + 1
+
+
+def paged(pages, t, total_ms, x, top, colour, emphasis):
+    """Pages in a box from top to the line above the bottom row, sliding between them."""
+    i, slide = page_at(pages, t, total_ms)
+    g.set_font("bitmap8")
+    g.set_clip(0, top - 1, W, H - top)
+    if slide:
+        page_text(pages[i - 1], x, top + slide - PAGE_LINES * 9, colour, emphasis)
+    page_text(pages[i], x, top + slide, colour, emphasis)
+    g.remove_clip()
+
+
+def draw_note(note, now):
+    """An ntfy message: amber title bar, big white text, a border marching round at first."""
+    title, text, shown_at = note[0], note[1], note[2]
+    elapsed = time.ticks_diff(now, shown_at)
+    if len(note) < 4:
+        note.append(make_pages(text))                   # worked out once per message
+    g.set_pen(pens["black"])
+    g.clear()
+    g.set_font("bitmap6")
+    g.set_pen(pens["amber"])
+    g.rectangle(0, 0, W, 9)
+    g.set_pen(pens["black"])
+    g.text(fit(title or "Message", W - 4), 2, 2, -1, 1)
+    paged(note[3], elapsed, MESSAGE_SECONDS * 1000 - 1000, 2, 12, "white", False)
+    if elapsed < 4000:                                  # 4 on, 4 off, moving along every 40 ms
+        g.set_pen(pens["amber"])
+        shift = elapsed // 40
+        i = 0
+        for x in range(W):
+            if (i + shift) % 8 < 4:
+                g.pixel(x, H - 1)
+            i += 1
+        for y in range(10, H - 1):
+            if (i + shift) % 8 < 4:
+                g.pixel(0, y)
+                g.pixel(W - 1, y)
+            i += 1
+    i75.update()
+
+
+def post_header(post):
+    """Blue bar with the route in a yellow badge, BUSBOT, and the delay in a red badge."""
+    g.set_font("bitmap6")
+    g.set_pen(pens["blue"])
+    g.rectangle(0, 0, W, 9)
+    line = post["line"]
+    lw = text_width(line)
+    g.set_pen(pens["yellow"])
+    g.rectangle(0, 0, lw + 4, 9)
+    g.set_pen(pens["black"])
+    g.text(line, 2, 2, -1, 1)
+    g.set_pen(pens["white"])
+    g.text("BUSBOT", lw + 7, 2, -1, 1)
+    mins = post["delay"] // 60
+    if mins >= 1:
+        d = "+%dm" % mins
+        dw = text_width(d)
+        g.set_pen(pens["red"])
+        g.rectangle(W - dw - 4, 0, dw + 4, 9)
+        g.set_pen(pens["black"])                        # black on red reads; white on red didn't
+        g.text(d, W - dw - 2, 2, -1, 1)
+
+
+POST_INTRO_MS = 3200   # the burning bus, route and delay, before the text
+POST_WIPE_MS = 300
+
+
+def post_intro(post, t):
+    """The burning bus; BUSBOT, the route and the delay slide in, the delay counts up."""
+    logo.draw(g, 0, 0, logo_pens, t)
+    x0 = int(96 - 56 * ease((t - 200) / 400))
+    g.set_font("bitmap6")
+    g.set_pen(pens["cyan"])
+    g.text("BUSBOT", x0, 1, -1, 1)
+    g.set_font("bitmap8")
+    lw = text_width(post["line"])
+    g.set_pen(pens["yellow"])
+    g.rectangle(x0, 10, lw + 4, 11)
+    g.set_pen(pens["black"])
+    g.text(post["line"], x0 + 2, 12, -1, 1)
+    mins = post["delay"] // 60
+    if mins >= 1:
+        g.set_pen(pens["red"])
+        g.text("+%d" % int(mins * ease((t - 500) / 700)), x0 + lw + 7, 12, -1, 1)
+        g.set_font("bitmap6")
+        g.set_pen(pens["white"])
+        g.text("MINS", x0, 25, -1, 1)
+        g.text("LATE", x0, 33, -1, 1)
+    if t > POST_INTRO_MS:                               # wipe to the text, left to right
+        g.set_pen(pens["black"])
+        g.rectangle(0, 0, int(W * ease((t - POST_INTRO_MS) / POST_WIPE_MS)), H)
+
+
+def draw_post(post, t):
+    """A bot post: the burning-bus intro, then the text in still pages of four lines,
+    numbers in amber, and a line along the bottom showing the time left."""
+    total = MESSAGE_SECONDS * 1000
+    g.set_pen(pens["black"])
+    g.clear()
+    if t < POST_INTRO_MS + POST_WIPE_MS:
+        post_intro(post, t)
+        i75.update()
+        return
+    if "pages" not in post:                             # worked out once per post
+        post["pages"] = make_pages(post["text"], "bristolbusbot.live")
+    rt = t - POST_INTRO_MS - POST_WIPE_MS
+    paged(post["pages"], rt, total - POST_INTRO_MS - POST_WIPE_MS - 1500, 1, 11, "white", True)
+    post_header(post)
+    left = max(0, W - W * t // total)
+    g.set_pen(pen(90, 200, 255, 0.35))
+    g.line(0, H - 1, W - 1, H - 1)
+    if left:
+        g.set_pen(pens["cyan"])
+        g.rectangle(0, H - 1, left, 1)
+    i75.update()
+
+
+# ---------------------------------------------------------------- departures
+# Layout (LED pixels): header y0-7, the next bus in a band at y9-19, an approach bar
+# at y21, then three more rows. See the Busboard Display design system.
+HERO_Y = 9
+BAR_Y = 21
+ROW_Y = [24, 32, 40]
+SLIDE_MS = 450       # rows slide up when the next bus goes
+SCROLL_SPEED = 18      # pixels per second
+SCROLL_PAUSE = 1500    # ms to hold at each end of a scroll
+
+# Shorter forms for common words, so fewer names need to scroll at all.
+ABBREVIATIONS = [
+    ("Bus Station", "Bus Stn"), ("Railway Station", "Rly Stn"), ("Station", "Stn"),
+    ("Trading Estate", "Trd Est"), ("Industrial Estate", "Ind Est"),
+    ("Shopping Centre", "Shop Ctr"), ("City Centre", "City Ctr"), ("Centre", "Ctr"),
+    ("Hospital", "Hosp"), ("Park & Ride", "P&R"), ("Leisure Park", "Leis Pk"),
+    ("Road", "Rd"), ("Street", "St"), ("Avenue", "Ave"), ("Lane", "Ln"),
+    (", ", " "),
+]
+
+
+def shorten(s):
+    if not getattr(config, "ABBREVIATE", True):
+        return s
+    for long, short in ABBREVIATIONS:
+        s = s.replace(long, short)
+    return s
+
+
+def server_clock(board, age_s):
+    """(minutes since midnight, "HH:MM") from the site's last_updated
+    ('2026-09-24 19:30:30 BST'), moved on by however long ago we fetched it."""
+    try:
+        hh = int(board["updated"][11:13])
+        mm = int(board["updated"][14:16])
+        ss = int(board["updated"][17:19])
+    except (ValueError, IndexError, TypeError):
+        return None, None
+    total = hh * 3600 + mm * 60 + ss + int(age_s)
+    hh = (total // 3600) % 24
+    mm = (total // 60) % 60
+    return hh * 60 + mm, "%02d:%02d" % (hh, mm)
+
+
+def to_minutes(v):
+    """A NIGHT_START / NIGHT_END setting as minutes since midnight:
+    23 (an hour) -> 1380, "00:30" -> 30, None -> None."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        hh, mm = v.split(":")
+        return int(hh) * 60 + int(mm)
+    return int(v) * 60
+
+
+def is_night(minute):
+    """Is this minute of the day (0-1439) inside NIGHT_START to NIGHT_END?"""
+    start = to_minutes(getattr(config, "NIGHT_START", None))
+    end = to_minutes(getattr(config, "NIGHT_END", None))
+    if start is None or end is None or minute is None:
+        return False
+    if start > end:
+        return minute >= start or minute < end
+    return start <= minute < end
+
+
+def scroll_pos(elapsed, travel):
+    """Hold, scroll left, hold. Returns (x offset, finished)."""
+    scroll_ms = travel * 1000 // SCROLL_SPEED
+    if elapsed < SCROLL_PAUSE:
+        return 0, False
+    if elapsed < SCROLL_PAUSE + scroll_ms:
+        return (elapsed - SCROLL_PAUSE) * SCROLL_SPEED // 1000, False
+    if elapsed < 2 * SCROLL_PAUSE + scroll_ms:
+        return travel, False
+    return travel, True
+
+
+def clipped_text(s, x, y, w, offset):
+    """Draw s inside a w-pixel-wide box starting at x, shifted left by offset."""
+    g.set_clip(x, y, w, 7)
+    g.text(s, x - offset, y, -1, 1)
+    g.remove_clip()
+
+
+anim = {"head_t": 0, "row_i": 0, "row_t": 0,                    # scrolling state, kept between frames
+        "where": False, "where_t": 0,                            # next bus: showing where it is, since when
+        "hero": None, "prev": None, "slide_t": None}             # the next bus, and the one that just left
+
+
+def live_bars(x, base, t, level=1.0):
+    """The 5x5 'live' glyph: three bars, 1, 3 and 5 high, lighting up in turn."""
+    lit = (1, 2, 3, 3)[(t // 260) % 4]
+    for b, h in enumerate((1, 3, 5)):
+        g.set_pen(col("green" if b < lit else "green_dim", level))
+        g.rectangle(x + b * 2, base - h, 1, h)
+
+
+def when_parts(r):
+    """(number or time, unit) for a departure: ("Due", ""), ("4", "m") or ("18:35", "")."""
+    mins = r[0]
+    if mins <= 0:
+        return "Due", ""
+    if mins < 60:
+        return str(mins), "m"
+    return r[4] or "--", ""
+
+
+DEST_SHOW_MS = 5000    # the next bus's destination shows at least this long...
+WHERE_SHOW_MS = 3500   # ...then where the bus is now, for this long
+SWAP_MS = 200          # the new text slides up into place
+
+
+def where_text(r, here):
+    """'at Baden Rd' for a live bus whose position we know, else None."""
+    stop = r[5] if len(r) > 5 else None
+    if not (r[3] and stop):
+        return None
+    stop = shorten(stop)
+    return "at your stop" if stop == here else "at " + stop
+
+
+def draw_hero(r, now, level, here=""):
+    """The next bus, big: yellow route chip, destination (taking turns with where
+    the bus is now, for live buses), minutes or a pulsing Due chip."""
+    eta, line, dest, live = r[0], r[1], r[2], r[3]
+    y = HERO_Y
+    g.set_font("bitmap8")
+    lw = text_width(line)
+    g.set_pen(col("yellow", level))
+    g.rectangle(0, y, lw + 4, 11)
+    g.set_pen(pens["black"])
+    g.text(line, 2, y + 2, -1, 1)
+
+    num, unit = when_parts(r)
+    if num == "Due":                                     # breathes between 65% and 100%
+        pulse = 0.65 + 0.35 * (0.5 + 0.5 * math.cos(now / 500 * math.pi))
+        dw = text_width("Due")
+        rx = W - dw - 4
+        g.set_pen(col("green", level * pulse))
+        g.rectangle(rx, y, dw + 4, 11)
+        g.set_pen(pens["black"])
+        g.text("Due", rx + 2, y + 2, -1, 1)
+    else:
+        g.set_font("bitmap6")
+        uw = text_width(unit) + 1 if unit else 0
+        g.set_font("bitmap8")
+        rx = W - uw - text_width(num)
+        g.set_pen(col("green" if live else "amber", level))
+        g.text(num, rx, y + 2, -1, 1)
+        if unit:
+            g.set_font("bitmap6")
+            g.text(unit, W - uw + 1, y + 3, -1, 1)
+            g.set_font("bitmap8")
+        if live:
+            rx -= 7
+            live_bars(rx, y + 9, now, level)
+
+    # destination and "at <stop>" take turns; a long one scrolls before its turn ends
+    dest = shorten(dest)
+    where = where_text(r, here)
+    if where is None:
+        anim["where"] = False
+    dx = lw + 7
+    dw = rx - dx - 3
+    texts = [(dest, "white" if live else "grey_text"), (where, "cyan")]
+    showing = 1 if anim["where"] else 0
+    el = time.ticks_diff(now, anim["where_t"])
+    travel = text_width(texts[showing][0]) - dw
+    if travel > 0:
+        off, done = scroll_pos(el, travel)
+    else:
+        off, done = 0, el >= (WHERE_SHOW_MS if showing else DEST_SHOW_MS)
+    if done:                                             # next turn (or scroll again)
+        if where is not None:
+            anim["where"] = not anim["where"]
+            showing = 1 - showing
+        anim["where_t"] = now
+        el, off = 0, 0
+    g.set_clip(dx, y, dw, 11)
+    rise = 0
+    if where is not None and el < SWAP_MS:               # the old text moves up and out
+        rise = int(11 * (1 - ease(el / SWAP_MS)))
+        old, old_colour = texts[1 - showing]
+        g.set_pen(col(old_colour, level))
+        g.text(old, dx, y + 2 + rise - 11, -1, 1)
+    text, colour = texts[showing]
+    g.set_pen(col(colour, level))
+    g.text(text, dx - off, y + 2 + rise, -1, 1)
+    g.remove_clip()
+    g.set_font("bitmap6")
+
+
+def bar_fill(r):
+    """How much of the approach bar to light: full when due, 1/15 more each minute nearer."""
+    return 1.0 if r[0] <= 0 else max(0.06, min(1.0, 1 - r[0] / 15))
+
+
+def approach_bar(r, fill, now):
+    g.set_pen(pens["green_dim"] if r[3] else pen(150, 85, 0, 0.6))
+    g.line(0, BAR_Y, W - 1, BAR_Y)
+    n = int(W * fill + 0.5)
+    if n > 0:
+        g.set_pen(pens["green"] if r[3] else pens["amber"])
+        g.rectangle(0, BAR_Y, n, 1)
+    if r[0] <= 0:                                        # due: a white comet runs along it
+        cx = (now % 1200) * (W + 8) // 1200 - 4
+        g.set_pen(pens["white"])
+        g.rectangle(max(0, cx - 2), BAR_Y, max(0, min(cx + 1, W) - max(0, cx - 2)), 1)
+
+
+def draw(board, age_s, stale, offline, now):
+    g.set_font("bitmap6")
+    g.set_pen(pens["black"])
+    g.clear()
+    _, clock = server_clock(board, age_s)
+    clock = clock or ""
+
+    # header: clock (colon blinks) and stop name (scrolls if too long)
+    cw = text_width(clock)
+    cx = W - cw
+    g.set_pen(pens["white"])
+    g.text(clock, cx, 0, -1, 1)
+    if clock and (now // 1000) % 2:
+        g.set_pen(pens["black"])
+        g.text(":", cx + text_width(clock[:2]), 0, -1, 1)
+
+    name = shorten(board["name"])
+    name_w = cx - 3
+    travel = text_width(name) - name_w
+    g.set_pen(pens["amber"])
+    if travel > 0:
+        off, done = scroll_pos(time.ticks_diff(now, anim["head_t"]), travel)
+        if done:
+            anim["head_t"] = now
+        clipped_text(name, 0, 0, name_w, off)
+    else:
+        g.text(name, 0, 0, -1, 1)
+    g.set_pen(pens["grey"])
+    g.line(0, 7, W, 7)
+
+    # status dot under the clock: red = offline, amber = old data
+    if offline or stale:
+        g.set_pen(pens["red"] if offline else pens["amber"])
+        g.rectangle(W - 2, 8, 2, 2)
+
+    # departures: the next one big, then three more
+    rows = []
+    for r in board["rows"]:
+        mins = r[0] - age_s // 60
+        if mins >= -1:
+            rows.append((mins, r[1], r[2], r[3], r[4], r[5] if len(r) > 5 else None))
+        if len(rows) == 1 + len(ROW_Y):
+            break
+    if not rows:
+        anim["hero"] = None
+        g.set_pen(pens["grey_text"])
+        g.text("No buses due", 0, 24, -1, 1)
+        i75.update()
+        return
+
+    # when the next bus changes (it's gone), cross-fade the hero and slide the rows up
+    hero = rows[0]
+    if anim["hero"] and (anim["hero"][1], anim["hero"][2]) != (hero[1], hero[2]):
+        anim["prev"] = anim["hero"]
+        anim["slide_t"] = now
+        anim["where"], anim["where_t"] = False, now      # a new bus starts with its destination
+        anim["row_i"] = -1
+    anim["hero"] = hero
+    p = 1.0
+    if anim["slide_t"] is not None:
+        p = time.ticks_diff(now, anim["slide_t"]) / SLIDE_MS
+        if p >= 1:
+            anim["slide_t"] = None
+            p = 1.0
+    here = shorten(board["name"])
+    if p < 0.5:
+        draw_hero(anim["prev"], now, 1 - ease(p * 2), here)
+    else:
+        draw_hero(hero, now, ease(p * 2 - 1) if p < 1 else 1.0, here)
+    fill = bar_fill(hero)
+    if p < 1:
+        before = bar_fill(anim["prev"])
+        fill = before + (fill - before) * ease(p)
+    approach_bar(hero, fill, now)
+
+    small = rows[1:]
+    shift = int(8 * (1 - ease(p)) + 0.5)
+    route_w = 0
+    for r in small:
+        route_w = max(route_w, text_width(r[1]))
+    laid_out = []
+    overflowing = []
+    for i, r in enumerate(small):
+        num, unit = when_parts(r)
+        when = num + unit
+        right = text_width(when) + (7 if r[3] and unit else 0)
+        dest = shorten(r[2])
+        dest_w = W - route_w - 3 - right - 3
+        if text_width(dest) > dest_w:
+            overflowing.append(i)
+        laid_out.append((r, when, dest, dest_w))
+
+    # only one row scrolls at a time; move on to the next when it finishes
+    if overflowing and anim["row_i"] not in overflowing:
+        anim["row_i"] = overflowing[0]
+        anim["row_t"] = now
+
+    for i, (r, when, dest, dest_w) in enumerate(laid_out):
+        y = ROW_Y[i] + shift
+        if y > H - 7:
+            continue
+        live = r[3]
+        g.set_pen(pens["yellow"])
+        g.text(r[1], 0, y, -1, 1)
+        if when == "Due":                                # breathes, doesn't blink
+            g.set_pen(col("green", 0.55 + 0.45 * (0.5 + 0.5 * math.cos(now / 500 * math.pi))))
+        else:
+            g.set_pen(pens["green"] if live else pens["amber"])
+        tx = W - text_width(when)
+        g.text(when, tx, y, -1, 1)
+        if live and when != "Due" and r[0] < 60:
+            live_bars(tx - 7, y + 6, now + i * 300)
+        g.set_pen(pens["white"] if live else pens["grey_text"])
+        dx = route_w + 3
+        if i == anim["row_i"] and i in overflowing:
+            off, done = scroll_pos(time.ticks_diff(now, anim["row_t"]), text_width(dest) - dest_w)
+            clipped_text(dest, dx, y, dest_w, off)
+            if done:
+                nxt = overflowing.index(i) + 1
+                anim["row_i"] = overflowing[nxt % len(overflowing)]
+                anim["row_t"] = now
+        else:
+            g.text(fit(dest, dest_w), dx, y, -1, 1)
+    i75.update()
+
+
+# ---------------------------------------------------------------- wifi
+rp2.country("GB")
+wlan = network.WLAN(network.STA_IF)
+
+
+def wifi_connect(while_waiting=None):
+    """Join WiFi. while_waiting(t) is called every 100 ms so a screen can animate."""
+    if wlan.isconnected():
+        return True
+    if not config.WIFI_SSID:
+        raise OSError("No WiFi set up")
+    wlan.active(True)
+    wlan.config(pm=0xa11140)
+    wlan.connect(config.WIFI_SSID, config.WIFI_PASSWORD)
+    for i in range(300):                      # up to 30 seconds
+        if wlan.isconnected():
+            return True
+        if while_waiting:
+            while_waiting(i * 100)
+        time.sleep(0.1)
+    status = wlan.status()
+    try:
+        wlan.disconnect()
+        wlan.active(False)
+    except Exception:
+        pass
+    raise OSError("No WiFi (" + str(status) + ")")
+
+
+# ---------------------------------------------------------------- data
+def get_url(url):
+    gc.collect()
+    r = requests.get(url, headers={"User-Agent": "busboard/1.0"})
+    try:
+        if r.status_code != 200:
+            raise OSError("HTTP " + str(r.status_code))
+        return r.text
+    finally:
+        r.close()
+
+
+def get_json(path):
+    return json.loads(get_url(config.BASE_URL + path))
+
+
+def merge(live, sched):
+    """Same rule as mergeDepartures() in the website's app.js:
+    keep every live bus; drop a timetabled one if a live bus on the same
+    line is within 5 minutes of it; sort by minutes to go."""
+    used = set()
+    out = []
+    for lv in live:
+        for i, s in enumerate(sched):
+            if i in used:
+                continue
+            if s.get("line") == lv.get("line") and abs(s.get("eta_mins", 999) - lv.get("eta_mins", 0)) <= 5:
+                used.add(i)
+                break
+        out.append((lv.get("eta_mins", 0), lv.get("line", ""), lv.get("destination", ""), True, None,
+                    lv.get("current_stop")))
+    for i, s in enumerate(sched):
+        if i not in used:
+            out.append((s.get("eta_mins", 0), s.get("line", ""), s.get("destination", ""), False,
+                        s.get("scheduled_time"), None))
+    out.sort(key=lambda d: d[0])
+    return out
+
+
+def retry_after(board, error):
+    """Seconds until the next try after a failed fetch. Retry quickly only
+    when there is nothing on screen yet, and never after "HTTP 429": the
+    site is asking us to slow down."""
+    if board is None and "HTTP 429" not in (error or ""):
+        return 10
+    return REFRESH_SECONDS
+
+
+def fetch_board():
+    if not config.STOP_CODE:
+        raise OSError("No stop set")
+    live = get_json("/api/departures/" + config.STOP_CODE)
+    sched = get_json("/api/scheduled-departures/" + config.STOP_CODE)
+    name = live.get("stop_name") or sched.get("stop_name") or config.STOP_CODE
+    updated = live.get("last_updated") or sched.get("last_updated") or ""
+    rows = merge(live.get("departures", []), sched.get("scheduled_departures", []))
+    del live, sched
+    gc.collect()
+    return {"name": name, "updated": updated, "rows": rows}
+
+
+posts_state = {"seen": [], "primed": False}
+
+
+def fetch_new_posts():
+    """New bot posts since last time. The first call just remembers what's
+    already there, so old posts aren't replayed when the board starts."""
+    data = get_json("/api/busbot-posts")
+    fresh = []
+    for p in data.get("posts", []):
+        key = p.get("postUrl") or p.get("timestamp")
+        if not key or key in posts_state["seen"]:
+            continue
+        posts_state["seen"] = (posts_state["seen"] + [key])[-40:]
+        if posts_state["primed"] and p.get("postText"):
+            fresh.append({"line": clean(p.get("line") or "?")[:4],
+                          "delay": p.get("delaySeconds") or 0,
+                          "text": clean(p.get("postText"))})
+    posts_state["primed"] = True
+    fresh.reverse()              # the feed is newest first; show oldest first
+    return fresh
+
+
+ntfy = {"seen": [], "since": None}
+
+
+def check_ntfy():
+    """(title, text) of the newest ntfy message we haven't shown yet, or None."""
+    since = ntfy["since"] or (str(NTFY_CHECK_SECONDS + 10) + "s")
+    body = get_url("https://ntfy.sh/" + NTFY_TOPIC + "/json?poll=1&since=" + since)
+    newest = None
+    for line in body.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if m.get("event") != "message" or m.get("id") in ntfy["seen"]:
+            continue
+        ntfy["seen"] = (ntfy["seen"] + [m.get("id")])[-10:]
+        ntfy["since"] = m.get("id")
+        newest = (clean(m.get("title") or ""), clean(m.get("message") or ""))
+    return newest
+
+
+# ---------------------------------------------------------------- buttons
+def check_buttons():
+    """Returns "A" or "B" once per press, else None. A also cycles brightness."""
+    global brightness
+    if i75.switch_pressed(SWITCH_A):
+        idx = 0
+        for i, b in enumerate(BRIGHT_STEPS):
+            if abs(b - brightness) < 0.01:
+                idx = i + 1
+        brightness = BRIGHT_STEPS[idx % len(BRIGHT_STEPS)]
+        make_pens()
+        while i75.switch_pressed(SWITCH_A):
+            time.sleep(0.05)
+        return "A"
+    if i75.switch_pressed(SWITCH_B):
+        held = time.ticks_ms()
+        while i75.switch_pressed(SWITCH_B):
+            time.sleep(0.05)
+        return "B3" if time.ticks_diff(time.ticks_ms(), held) >= 3000 else "B"
+    return None
+
+
+# ---------------------------------------------------------------- demo mode
+DEMO_BOARD = {"name": "Temple Meads Station", "updated": "2026-09-25 18:09:00 BST", "rows": [
+    (0, "72", "University of the West of England", True, None, "Temple Meads Station"),
+    (4, "M1", "Cribbs Causeway Bus Station", True, None, "Broadmead"),
+    (9, "2", "Stockwood", False, "18:18", None),
+    (15, "8", "Clifton Village", True, None, "Redcliffe Hill"),
+    (26, "76", "Hengrove Leisure Park", False, "18:35", None),
+]}
+DEMO_POST = {"line": "X11", "delay": 1506, "text": clean(
+    "At 17:40, the inbound X11 was 25 minutes late at Queens Road East. Spending about "
+    "£190 million on First Bus electrification for a 26% zero-emission UK bus fleet by "
+    "March 2026 is grand, but passengers at the stop would settle for a bus that actually turns up.")}
+
+
+def demo():
+    """Loops through every screen with made-up data. No WiFi needed. RST to leave."""
+    scenes = [
+        ("start-up", 5000), ("board", 20000), ("message", 10000), ("post", MESSAGE_SECONDS * 1000),
+        ("error", 6000), ("sleep", 20000), ("morning", MORNING_SECONDS * 1000),
+    ]
+    while True:
+        for name, length in scenes:
+            start = time.ticks_ms()
+            note = ["Dinner", "Tea's ready, come downstairs!", start]
+            post = dict(DEMO_POST)
+            while True:
+                t = time.ticks_diff(time.ticks_ms(), start)
+                if t >= length or check_buttons() == "B":      # B skips to the next scene
+                    break
+                if name == "start-up":
+                    splash("Joining WiFi", t)
+                elif name == "board":
+                    draw(DEMO_BOARD, 0, False, False, time.ticks_ms())
+                elif name == "message":
+                    draw_note(note, time.ticks_ms())
+                elif name == "post":
+                    draw_post(post, t)
+                elif name == "error":
+                    error_screen("Oops", "No WiFi (-2)", t)
+                elif name == "sleep":
+                    sleep_screen(t, length)
+                elif name == "morning":
+                    morning_screen(t)
+                time.sleep(0.03)
+
+
+# ---------------------------------------------------------------- reports and updates
+def status(event, board, fetched_at, last_error, urgent=False):
+    age = time.ticks_diff(time.ticks_ms(), fetched_at) // 60000 if board else None
+    updates("report", event, BOARD_ID, VERSION,
+            {"last good times": None if age is None else "%d min ago" % age,
+             "last error": last_error}, urgent)
+
+
+def check_for_update():
+    """Install a newer signed release if there is one (the board then restarts)."""
+    start = time.ticks_ms()
+
+    def progress(pct):
+        splash("Updating %d%%" % pct, time.ticks_diff(time.ticks_ms(), start))
+    return updates("check", VERSION, progress) or "update check failed"
+
+
+# ---------------------------------------------------------------- main loop
+def main():
+    global last_hour
+    boot = time.ticks_ms()
+    splash("Joining WiFi", 0)
+    for i in range(30):                       # 3 s: let WiFi settle; hold A for demo mode
+        if i75.switch_pressed(SWITCH_A):
+            demo()
+        splash("Joining WiFi", i * 100)
+        time.sleep(0.1)
+    if getattr(config, "DEMO_MODE", False):
+        demo()
+
+    board = None
+    fetched_at = 0
+    next_fetch = 0
+    next_posts = 0
+    offline = False
+    last_error = None
+    note = None                # [title, text, shown_at] while an ntfy message is up
+    next_note_check = 0
+    post = None                # (post, shown_at) while a bot post is up
+    post_queue = []
+    night_since = None         # when the night started, or None in the day
+    morning_since = None       # when the morning screen started, or None
+    started_reported = False   # the start-up status report has gone
+    healthy = False            # ran long enough to count as a good version
+
+    def waiting(t):            # animate while joining WiFi
+        if board is None:
+            splash("Joining WiFi", time.ticks_diff(time.ticks_ms(), boot))
+
+    while True:
+        now = time.ticks_ms()
+
+        # buttons
+        pressed = check_buttons()
+        if pressed == "B3":
+            result = check_for_update()       # only returns if nothing was installed
+            status("checked: " + result, board, fetched_at, last_error)
+            note = ["Update check", result, time.ticks_ms()]
+        elif pressed == "B":
+            if note:
+                note = None                       # dismiss a message
+            elif post:
+                post = None                       # dismiss a bot post
+            else:
+                next_fetch = now                  # refresh the times
+
+        # bus times (and bot posts)
+        if time.ticks_diff(now, next_fetch) >= 0:
+            i75.set_led(0, 0, 40)
+            wait_s = REFRESH_SECONDS
+            try:
+                wifi_connect(waiting)
+                board = fetch_board()
+                fetched_at = time.ticks_ms()
+                last_hour = board["updated"][:13] or last_hour
+                offline = False
+                last_error = None
+                i75.set_led(0, 0, 0)
+                if not started_reported:
+                    started_reported = True
+                    news = updates("take_pending")     # e.g. "rolled back from v4..."
+                    status(news or "started", board, fetched_at, None,
+                           urgent=bool(news) and "updated" not in news)
+                    check_for_update()
+            except Exception as e:
+                last_error = str(e) or e.__class__.__name__
+                print("fetch failed:", last_error)
+                offline = True
+                i75.set_led(40, 0, 0)
+                wait_s = retry_after(board, last_error)
+            next_fetch = time.ticks_add(time.ticks_ms(), wait_s * 1000)
+
+        # bot posts, on their own slower timer
+        if SHOW_BOT_POSTS and not offline and time.ticks_diff(now, next_posts) >= 0:
+            try:
+                fresh = fetch_new_posts()
+                if night_since is None:           # bot posts don't wake it up
+                    post_queue = (post_queue + fresh)[-3:]
+            except Exception as e:
+                print("bot posts failed:", e)
+            next_posts = time.ticks_add(time.ticks_ms(), POSTS_CHECK_SECONDS * 1000)
+
+        # ntfy messages
+        if NTFY_TOPIC and time.ticks_diff(now, next_note_check) >= 0:
+            try:
+                wifi_connect()
+                got = check_ntfy()
+                if got and (got[0] or got[1]):
+                    note = [got[0], got[1], time.ticks_ms()]
+            except Exception as e:
+                print("ntfy check failed:", e)
+            next_note_check = time.ticks_add(time.ticks_ms(), NTFY_CHECK_SECONDS * 1000)
+
+        # day or night?
+        now = time.ticks_ms()
+        age_s = time.ticks_diff(now, fetched_at) // 1000
+        minute = server_clock(board, age_s)[0] if board else None
+        if is_night(minute):
+            if night_since is None:
+                night_since = now
+                post, post_queue = None, []
+        elif night_since is not None:
+            night_since = None
+            morning_since = now
+            status("good morning", board, fetched_at, last_error)    # the daily report
+            check_for_update()
+
+        # what to show, most important first
+        if note and time.ticks_diff(now, note[2]) < MESSAGE_SECONDS * 1000:
+            draw_note(note, now)                               # messages even wake it up
+        elif night_since is not None:
+            note = None
+            t = time.ticks_diff(now, night_since)
+            total = SLEEP_ANIMATION_MINUTES * 60000
+            if t < total:
+                sleep_screen(t, total)
+            else:
+                blank()
+                time.sleep(0.2)                                # nothing moving: go easy
+        elif morning_since is not None and time.ticks_diff(now, morning_since) < MORNING_SECONDS * 1000:
+            note = None
+            morning_screen(time.ticks_diff(now, morning_since))
+        else:
+            note = None
+            if post and time.ticks_diff(now, post[1]) >= MESSAGE_SECONDS * 1000:
+                post = None
+            if post is None and post_queue:
+                post = (post_queue.pop(0), now)
+            if post:
+                draw_post(post[0], time.ticks_diff(now, post[1]))
+            elif board is None:
+                if last_error:
+                    error_screen("Oops", last_error, time.ticks_diff(now, boot))
+                else:
+                    splash("Joining WiFi", time.ticks_diff(now, boot))
+            elif age_s > 180:
+                error_screen("Oops", "Times out of date", now)
+            else:
+                draw(board, age_s, stale=age_s > 90, offline=offline, now=now)
+
+        if not healthy and time.ticks_diff(now, boot) >= HEALTHY_AFTER_S * 1000:
+            healthy = True
+            updates("mark_healthy", VERSION)
+
+        time.sleep(0.03)       # about 30 frames a second, for smooth scrolling
+
+
+try:
+    main()
+except KeyboardInterrupt:
+    blank()
+except Exception as e:
+    # Report it, show the error with the burning bus for a minute, then restart.
+    print("crashed:", e)
+    updates("note_crash")
+    updates("crash_report", BOARD_ID, VERSION, str(e) or e.__class__.__name__, last_hour)
+    try:
+        start = time.ticks_ms()
+        while time.ticks_diff(time.ticks_ms(), start) < 60000:
+            error_screen("Crashed", str(e), time.ticks_diff(time.ticks_ms(), start))
+            time.sleep(0.05)
+    except Exception:
+        time.sleep(60)
+    machine.reset()
