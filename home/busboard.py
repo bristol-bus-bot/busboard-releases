@@ -36,7 +36,7 @@ except ImportError:
 import logo
 
 # ---------------------------------------------------------------- settings
-VERSION = 4            # a plain counter: each release is one more than the last
+VERSION = 5            # a plain counter: each release is one more than the last
 BOARD_ID = binascii.hexlify(machine.unique_id()).decode()
 
 DEFAULTS = {"WIFI_SSID": None, "WIFI_PASSWORD": None, "STOP_CODE": None,
@@ -523,19 +523,26 @@ def shorten(s):
     return s
 
 
-def server_clock(board, age_s):
-    """(minutes since midnight, "HH:MM") from the site's last_updated
-    ('2026-09-24 19:30:30 BST'), moved on by however long ago we fetched it."""
+def server_seconds(board, age_s):
+    """Seconds since midnight, advanced from the site's last_updated."""
     try:
         hh = int(board["updated"][11:13])
         mm = int(board["updated"][14:16])
         ss = int(board["updated"][17:19])
     except (ValueError, IndexError, TypeError):
+        return None
+    return (hh * 3600 + mm * 60 + ss + int(age_s)) % 86400
+
+
+def hhmm(minute):
+    return "%02d:%02d" % (minute // 60, minute % 60)
+
+
+def server_clock(board, age_s):
+    total = server_seconds(board, age_s)
+    if total is None:
         return None, None
-    total = hh * 3600 + mm * 60 + ss + int(age_s)
-    hh = (total // 3600) % 24
-    mm = (total // 60) % 60
-    return hh * 60 + mm, "%02d:%02d" % (hh, mm)
+    return total // 60, hhmm(total // 60)
 
 
 def to_minutes(v):
@@ -976,12 +983,14 @@ def check_ntfy():
 # can't sign in to Google). Its link arrives by ntfy and is kept in xmas.json.
 # ntfy commands (send them as the message text):
 #   xmas sheet <link>   use this published CSV link for the jobs
-#   xmas preview        Christmas mode now, for XMAS_PREVIEW_MINUTES, to try it out
+#   xmas preview / stop rehearse the whole day / leave the rehearsal early
+#   xmas delay 15       move dinner only, 15 minutes later than the sheet
+#   xmas served / reset sit down now / use the sheet's dinner time again
 #   xmas off / xmas on  skip Christmas mode this year / bring it back
 # The jobs are the rows under a header row with "Time" and "Task" columns (and
 # optionally "Where", "Who" and "Helper"), whose time looks like 14:48.
 XMAS_FILE = "xmas.json"
-XMAS_SCENE_MS = 20000         # each festive scene stays up this long
+XMAS_SCENE_MS = 10000         # each festive scene stays up this long
 XMAS_JOB_MS = 45000           # each job from the timeline stays up this long
 XMAS_JOB_INTRO_MS = 3500      # the time and who's doing it, big, before the details
 XMAS_JOB_LATE = 10            # a job is still shown up to this many minutes after its time
@@ -991,7 +1000,8 @@ CHRISTMAS_DAY = getattr(config, "CHRISTMAS_DAY", True)
 
 _saved = read_json(XMAS_FILE)
 xmas = {"url": _saved.get("url"), "off": _saved.get("off"), "jobs": [], "error": None,
-        "next_sheet": 0, "shown": [], "queue": [], "job": None, "preview_until": None}
+        "next_sheet": 0, "shown": [], "queue": [], "job": None, "preview": None,
+        "delay": 0, "served": None, "arrival": None, "arrived": False}
 del _saved
 
 DAYS_IN_MONTH = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
@@ -1018,10 +1028,10 @@ def board_date(board, age_s):
 def christmas_on(board, age_s, now):
     """Show Christmas mode now? On 25 December (unless switched off this year),
     or while a preview is running."""
-    if xmas["preview_until"] is not None:
-        if time.ticks_diff(xmas["preview_until"], now) > 0:
+    if xmas["preview"] is not None:
+        if time.ticks_diff(now, xmas["preview"]["start"]) < XMAS_PREVIEW_MINUTES * 60000:
             return True
-        xmas["preview_until"] = None
+        xmas["preview"] = None
     if not CHRISTMAS_DAY or board is None:
         return False
     date = board_date(board, age_s)
@@ -1174,7 +1184,7 @@ def read_sheet():
 
 def queue_due_jobs(minute):
     """Queue the jobs whose time has come (each once)."""
-    for j in xmas["jobs"]:
+    for j in scheduled_jobs():
         key = "%d %s" % (j[0], j[2][:24])
         if j[0] <= minute < j[0] + XMAS_JOB_LATE and key not in xmas["shown"]:
             xmas["shown"] = (xmas["shown"] + [key])[-60:]
@@ -1183,18 +1193,51 @@ def queue_due_jobs(minute):
 
 def next_jobs(minute, n):
     """The next n jobs at or after this minute."""
+    jobs = scheduled_jobs()
     if minute is None:
-        return xmas["jobs"][:n]
-    return [j for j in xmas["jobs"] if j[0] >= minute][:n]
+        return jobs[:n]
+    return [j for j in jobs if j[0] >= minute][:n]
+
+
+def sheet_dinner():
+    """When the main meal is served, from a job like "Mains served", or None."""
+    # A successful sheet read replaces the list. Scan it once per refresh.
+    if xmas.get("meal_jobs") is not xmas["jobs"]:
+        xmas["meal_jobs"] = xmas["jobs"]
+        xmas["meal"] = None
+        for job in xmas["jobs"]:
+            task = job[2].lower()
+            if "mains served" in task or "dinner served" in task or "main course served" in task:
+                xmas["meal"] = job
+                break
+        xmas["adjusted"] = None
+    return xmas["meal"][0] if xmas["meal"] else None
+
+
+def scheduled_jobs():
+    """Keep cooking times intact. Move only the sheet's serving announcement."""
+    jobs = xmas["jobs"]
+    if xmas["preview"] or (not xmas["delay"] and xmas["served"] is None):
+        return jobs
+    if sheet_dinner() is None:
+        return jobs
+    if xmas.get("adjusted") is None:
+        meal = xmas["meal"]
+        adjusted = [j for j in jobs if j is not meal]
+        if xmas["served"] is None:
+            adjusted.append((dinner_minute(),) + meal[1:])
+            adjusted.sort(key=lambda j: j[0])
+        xmas["adjusted"] = adjusted
+    return xmas["adjusted"]
 
 
 def dinner_minute():
-    """When the main meal is served, from a job like "Mains served", or None."""
-    for words in ("mains served", "dinner served", "served"):
-        for j in xmas["jobs"]:
-            if words in j[2].lower():
-                return j[0]
-    return None
+    if xmas["preview"]:
+        return xmas["preview"]["dinner"]
+    if xmas["served"] is not None:
+        return xmas["served"]
+    target = sheet_dinner()
+    return target + xmas["delay"] if target is not None else None
 
 
 def xmas_command(text, now, minute):
@@ -1203,22 +1246,46 @@ def xmas_command(text, now, minute):
     cmd = words[1].lower() if len(words) > 1 else ""
     year = (last_hour or "")[:4] or "?"
     if cmd == "sheet" and len(words) > 2:
+        xmas["preview"] = None
         xmas["url"] = words[2]
         save_xmas()
         xmas["next_sheet"] = time.ticks_add(now, XMAS_SHEET_SECONDS * 1000)
         return ("Christmas sheet", "Saved. " + read_sheet())
     if cmd == "preview":
-        xmas["preview_until"] = time.ticks_add(now, XMAS_PREVIEW_MINUTES * 60000)
         result = read_sheet()
-        xmas["next_sheet"] = time.ticks_add(now, XMAS_SHEET_SECONDS * 1000)
-        if xmas["jobs"]:              # show one job straight after this note, as a sample
-            sample = (next_jobs(minute, 1) or xmas["jobs"][:1])[0]
-            xmas["queue"] = [sample]
-        return ("Christmas preview", "%d minutes of Christmas mode. %s"
-                % (XMAS_PREVIEW_MINUTES, result))
+        xmas["preview"] = make_preview(time.ticks_ms())
+        return ("15 min preview", result)
+    if cmd == "stop":
+        xmas["preview"] = None
+        return ("Christmas", "Preview stopped.")
+    if cmd in ("delay", "served", "reset"):
+        if xmas["preview"]:
+            return ("Preview only", "Send xmas stop before changing the real dinner time.")
+        delay = 0
+        served = None
+        if cmd == "delay":
+            target = sheet_dinner()
+            if target is None:
+                return ("Christmas", "No mains time in the sheet.")
+            if len(words) != 3 or len(words[2]) > 4 or not words[2].isdigit():
+                return ("Christmas", "Try xmas delay 15.")
+            delay = int(words[2])
+            if target + delay >= 1440:
+                return ("Christmas", "Dinner must be before midnight.")
+        if cmd == "served":
+            if minute is None:
+                return ("Christmas", "Waiting for the clock.")
+            served = minute
+        xmas.update(delay=delay, served=served, arrived=False, arrival=None, adjusted=None)
+        if cmd == "served":
+            return None  # go straight to the arrival animation
+        if delay:
+            return ("Service update", "Dinner at %s. %d min late due to roast potatoes."
+                    % (hhmm(target + delay), delay))
+        return ("Christmas", "Back to the sheet timetable.")
     if cmd == "off":
         xmas["off"] = year
-        xmas["preview_until"] = None
+        xmas["preview"] = None
         xmas["queue"], xmas["job"] = [], None
         save_xmas()
         return ("Christmas", "Christmas mode off for " + year + '. "xmas on" brings it back.')
@@ -1234,6 +1301,10 @@ def next_xmas_job(now):
     job = xmas["job"]
     if job and time.ticks_diff(now, job["at"]) >= XMAS_JOB_MS:
         job = xmas["job"] = None
+    if xmas["arrival"] is not None:
+        if time.ticks_diff(now, xmas["arrival"]) < XMAS_SCENE_MS:
+            return None
+        xmas["arrival"] = None
     if job is None and xmas["queue"]:
         job = xmas["job"] = {"job": xmas["queue"].pop(0), "at": now}
     return job
@@ -1385,37 +1456,67 @@ def scene_logo(t, minute, clock, now):
     clock_text(clock, W - 26, 39, "white", now)
 
 
+def job_label(j, width):
+    """Short departure-board label. Keep the whole task for the actual alert."""
+    task = j[2]
+    for sep in (":", ",", ".", " (", " for ", " of the "):
+        task = task.split(sep, 1)[0]
+    return fit(wrap_lines(task.strip() or j[2], width)[0], width)
+
+
 def job_line(j):
-    who = j[3] or j[1]
-    return "%02d:%02d %s" % (j[0] // 60, j[0] % 60, (who + ": " + j[1]) if j[3] and j[1] else who)
+    when = "%02d:%02d " % (j[0] // 60, j[0] % 60)
+    return when + job_label(j, W - 4 - text_width(when))
+
+
+def dinner_route(left, now):
+    """A miniature bus approaches a steaming plate from 8am onwards."""
+    span = max(1, (dinner_minute() - 480) * 60)
+    x = 71 - min(71, left * 71 // span)
+    box("grey", 0, 29, W, 1)
+    box("red", x, 21, 13, 7)
+    for dx in (1, 4, 7, 10):
+        box("gold", x+dx, 22, 2, 2)
+        box("cyan", x+dx, 25, 2, 1)
+    for dx in (2, 9):
+        box("white", x+dx, 28, 2, 2)
+    disc("tan", 90, 27, 3)
+    box("white", 85, 28, 11, 2)
+    for dx in (88, 92):
+        box("snow", dx, 20 + (now//340 + dx//2)%3, 1, 2)
+
+
+def scene_arrival(t, minute, clock, now):
+    caption("NOW ARRIVING", 1, "gold")
+    caption("Christmas dinner", 11, "white")
+    for i in range(26):
+        box(LIGHTS[i%4], (i*37 + t//120)%W, 20+(t//70+i*13)%19, 2, 2)
+    decker(min(36, t//65-24), 23, min(t, 3900))
+    caption("Platform 1" if t < 5500 else "Take your seats!", 40, "green")
 
 
 def scene_countdown(t, minute, clock, now):
     """Dinner countdown and the next two jobs."""
-    g.set_font("bitmap6")
-    g.set_pen(pens["red"])
-    g.text("Christmas", 0, 0, -1, 1)
-    clock_text(clock, W - 26, 0, "white", now)
     dinner = dinner_minute()
-    g.set_font("bitmap8")
     if dinner is not None and minute is not None and minute < dinner:
-        left = dinner - minute
-        g.set_font("bitmap6")
-        g.set_pen(pens["green"])
-        g.text("Dinner in", 0, 10, -1, 1)
-        g.set_font("bitmap8")
-        g.set_pen(pens["gold"])
-        g.text("%dh %02dm" % (left // 60, left % 60) if left >= 60 else "%d min" % left, 0, 18, -1, 1)
+        left = (dinner-minute)*60 - xmas.get("second", 0)
+        heading = "Sitting down in"
+        if left <= 600:
+            heading = "LAST ORDERS"
+        elif left <= 3600:
+            heading = "Final approach"
+        caption(heading, 0, "red" if left <= 600 else "green")
+        caption("%02d:%02d:%02d" % (left//3600, left//60%60, left%60), 10, "gold")
+        dinner_route(left, now)
     elif dinner is not None and minute is not None and minute < dinner + 90:
-        g.set_pen(pens["green"])
-        g.text("Enjoy your", 0, 10, -1, 1)
-        g.text("dinner!", 0, 19, -1, 1)
+        caption("Service suspended", 0, "red")
+        caption("Food coma", 10, "gold")
+        caption("until teatime", 20, "white")
     else:
-        g.set_pen(pens["green"])
-        g.text("Merry", 0, 10, -1, 1)
-        g.text("Christmas!", 0, 19, -1, 1)
-    g.set_pen(pens["grey"])
-    g.line(0, 29, W - 1, 29)
+        caption("Merry Christmas!", 3, "green")
+        if clock:
+            caption(clock, 15, "white")
+    box("grey", 0, 30, W, 1)
     g.set_font("bitmap6")
     upcoming = next_jobs(minute, 2)
     if upcoming:
@@ -1433,16 +1534,375 @@ def scene_countdown(t, minute, clock, now):
         g.text("No more jobs!", 0, 31, -1, 1)
 
 
-XMAS_SCENES = (scene_tree, scene_sleigh, scene_countdown, scene_logo)
+# Little Christmas films. The bottom nine pixels are the destination blind.
+def box(colour, x, y, w, h):
+    g.set_pen(pens[colour])
+    g.rectangle(x, y, w, h)
+
+
+def disc(colour, x, y, radius):
+    g.set_pen(pens[colour])
+    for dy in range(-radius, radius + 1):
+        dx = int(math.sqrt(radius * radius - dy * dy))
+        g.rectangle(x - dx, y + dy, 2 * dx + 1, 1)
+
+
+def caption(text, y=40, colour="amber"):
+    g.set_font("bitmap6")
+    g.set_pen(pens[colour])
+    g.text(text, (W - text_width(text)) // 2, y, -1, 1)
+
+
+def decker(x, y, t, paint="red"):
+    # 24 x 14, facing right. Lit saloons, destination blind and wheel hubs.
+    box(paint, x, y + 1, 24, 11)
+    box("snow", x + 1, y, 21, 1)
+    box("black", x + 15, y + 6, 9, 5)
+    box("gold", x + 16, y + 6, 5, 1)
+    box("cyan", x + 21, y + 7, 3, 3)
+    for i in range(5):
+        box("blue", x + 1 + 4*i, y + 2, 3, 3)
+        box("gold", x + 1 + 4*i, y + 2, 3, 2)
+        if i < 3:
+            box("black", x + 1 + 4*i, y + 7, 3, 3)
+            box("cyan", x + 1 + 4*i, y + 7, 2, 2)
+    box("white", x + 22, y + 10, 2, 1)
+    for axle in (5, 18):
+        disc("black", x + axle, y + 12, 2)
+        box("grey_text", x + axle, y + 12, 1 + t // 110 % 2, 1)
+
+
+def winter_road(t):
+    snow(t, 17, 0, 34)
+    box("snow", 0, 36, W, 2)
+    for i in range(7):
+        box("grey", i * 16 - t // 50 % 16, 38, 6, 1)
+
+
+def scene_plaza(t, minute, clock, now):
+    winter_road(t)
+    for i in range(3):
+        x = 57 + i * 10
+        y = 8 + abs(i - 1) * 5
+        box("blue", x, y, 10, 36-y)
+        for floor in range(6):
+            if t > floor * 400 + i * 150:
+                box("gold", x+2, 32 - floor*3, 6, 1)
+    # A very small rooftop firework.
+    r = t // 90 % 15
+    if t > 2400:
+        for i in range(8):
+            box(LIGHTS[i % 4], 71 + int(r*math.cos(i*.785)),
+                6 + int(r*math.sin(i*.785)) + r*r//24, 2, 2)
+    decker(min(31, t // 85 - 24), 22, min(t, 4675))
+    caption("X1  Nakatomi Plaza" if t < 6200 else "Lift out of order")
+
+
+def scene_speed(t, minute, clock, now):
+    winter_road(t * 5)
+    speed = 50 + abs(t % 4800 - 2400) // 230
+    caption("%d MPH" % speed, 2, "red" if speed < 53 else "green")
+    box("grey", 18, 12, 60, 2)
+    box("gold", 18, 12, speed - 10, 2)
+    box("red", 58, 10, 1, 6)
+    for i in range(4):
+        box("grey_text", (i*29 - t//6) % 110 - 14, 19 + 4*i, 12, 1)
+    decker(36 + int(13*math.sin(t/600)), 21 + t//120%2, t)
+    caption("Do not stop" if speed > 52 else "NO BELL PLEASE")
+
+
+def scene_timebus(t, minute, clock, now):
+    winter_road(t)
+    if t < 5500:
+        caption("%d MPH" % min(88, t//60), 4, "cyan")
+        decker(-24 + (t//50)**2//125, 22, t)
+    else:
+        for x in range(0, 90, 3):
+            h = (x*7 + t//70) % 8 + 1
+            box("red", x, 36-h, 3, h)
+            box("gold", x, 36-h//2, 2, h//2+1)
+        caption("Next bus", 5, "white")
+        caption("1985", 15, "cyan")
+    caption("Time diversion")
+
+
+def scene_cliff(t, minute, clock, now):
+    snow(t, 16, 0, 38)
+    box("brown", 0, 26, 72, 12)
+    box("snow", 0, 25, 72, 2)
+    for i, colour in enumerate(("red", "white", "blue")):
+        x = min(t//55 - 24, 59) - i*27
+        decker(x, 11, min(t, 4565), colour)
+    if t > 4800:
+        caption("!", 2 + t//300%2, "gold")
+        for i in range(3):
+            box("tan", 73+i*3, 26 + (t//85 + i*5)%12, 2, 2)
+    caption("The Bristol Job" if t < 4900 else "End of the line")
+
+
+def scene_rail(t, minute, clock, now):
+    winter_road(t)
+    if t < 5000:
+        x = t//40 - 23
+        box("tree", x, 19, 11, 13)
+        box("gold", x+2, 21, 6, 5)
+        box("green_dim", x+11, 24, 15, 8)
+        box("red", x+21, 19, 4, 6)
+        box("red", x+19, 18, 8, 2)
+        for i in range(4):
+            disc("grey_text", x+4+i*6, 33, 3)
+            disc("snow", x+22-i*6, 15-i*3-t//150%3, i+1)
+        caption("Polar service")
+    else:
+        decker(min(36, (t-5000)//40-24), 22, min(t, 7400))
+        caption("Rail replacement")
+
+
+def scene_rescue(t, minute, clock, now):
+    winter_road(t)
+    sprite(SLEIGH, 6, 26)
+    if t > 3100:
+        box("black", 9, 26, 6, 5)
+        if t < 5200:
+            sprite(SLEIGH[:5], 9 + (t-3100)//80, 27)
+    for i in range(3):
+        disc("grey", 8+i*3, 23-(t//180+5*i)%14, 1+i)
+    x = min(33, t//55-24) + max(0, t-6800)//40
+    if t < 5500:
+        box("white", 51, 25, 1, 11)
+        box("red", 48, 21, 7, 5)
+        box("white", 49, 23, 5, 1)
+    decker(x, 22, min(t, 3135)+max(0, t-6800))
+    if t >= 5200:
+        sprite(SLEIGH[:5], x+12, 23)
+    caption("Sleigh failure" if t < 4000 else "N25  North Pole")
+    caption("BUS STOP" if t < 4000 else "Last one tonight", 4, "white")
+
+
+def scene_miracle(t, minute, clock, now):
+    winter_road(t)
+    for i in range(3):
+        decker(min(65, t//47-24) - 28*i, 22, min(t, 4183))
+    if t > 4300:
+        caption("All on time", 5, "green")
+    caption("Due  Due  Due" if t < 4300 else "A Bristol miracle")
+
+
+def scene_clifton(t, minute, clock, now):
+    snow(t, 12, 0, 38)
+    y = max(16, 49-t//155)
+    disc("brown", 48, y, 14)
+    for i in range(-2, 3):
+        disc("white", 48+i*4, y-8+abs(i), 5)
+    for i in (-1, 1):
+        box("tree", 48+i*4-3, y-15, 7, 3)
+        disc("red", 48+i*2, y-13, 2)
+    for x in range(0, W, 3):
+        top = 18 - (x-48)**2//64 if 17 <= x <= 79 else 21-min(x,95-x)
+        box("grey", x, top, 1, 31-top)
+        box("gold", x, top, 2, 1)
+    for x in (14, 76):
+        box("tan", x, 4, 6, 34)
+        box("snow", x-1, 3, 8, 2)
+        box("black", x+2, 9, 2, 19)
+    box("white", 0, 31, W, 1)
+    box("black", 20, 32, 56, 7)
+    decker(t//84-24, 17, t)
+    box("black", 0, 38, W, 10)
+    caption("Clifton" if t < 4200 else "Pudding rising")
+
+
+def scene_sprouts(t, minute, clock, now):
+    winter_road(t*2)
+    x = int(7*math.sin(t/550))
+    for i in range(3):
+        cx = 45 - i*20 + x
+        cy = 28 - int(17*abs(math.sin(t/430+i)))
+        disc("tree", cx, cy, 8)
+        disc("green", cx-2, cy-2, 5)
+        for dx in (1, 5):
+            box("white", cx+dx, cy-3, 2, 4)
+            box("black", cx+dx+1, cy-2, 1, 2)
+        box("black", cx+2, cy+3, 3, 1)
+    decker(65+x, 21+t//110%2, t)
+    caption("Sprouts in pursuit")
+
+
+def scene_gravy(t, minute, clock, now):
+    winter_road(t)
+    decker(min(38, t//60-24), 22, min(t, 3720))
+    for x in range(0, W, 3):
+        y = max(23, 37-t//500) + int(2*math.sin(x/7+t/350))
+        box("brown", x, y, 3, 39-y)
+        box("tan", x, y, 3, 1)
+    caption("Gravy warning" if t < 4200 else "Via roasties")
+    if t > 4200:
+        caption("DIVERTED", 6, "red")
+
+
+def scene_flight(t, minute, clock, now):
+    disc("snow", 68, 15, 13)
+    disc("grey_text", 73, 10, 3)
+    snow(t, 17, 0, 38)
+    for i in range(11):
+        box("blue", (10*i-t//130)%110-10, 30+i%5, 8, 5)
+    x = t//68-24
+    y = 14 + int(6*math.sin(t/1200))
+    decker(x, y, t)
+    g.set_pen(pens["red"])
+    g.line(x-12, y+6, x, y+9)
+    disc("white", x-18, y+7, 6)
+    disc("white", x-18, y, 4)
+    box("amber", x-15, y, 4, 1)
+    box("black", x-17, y-2, 1, 1)
+    box("red", x-22, y+3, 9, 2)
+    caption("Flying tonight" if t < 4500 else "Single or return?")
+
+
+def scene_disruption(t, minute, clock, now):
+    caption("SERVICE UPDATE", 2, "amber")
+    box("grey", 2, 11, 92, 1)
+    a, b, c = (("X1  North Pole", "Cancelled", "Reindeer strike"),
+               ("M1  Cribbs", "Diverted via", "Bethlehem"),
+               ("Severe delays", "Excessive", "merriment"))[(t//3400)%3]
+    caption(a, 15, "white")
+    caption(b, 26, "red")
+    caption(c, 36)
+
+
+def scene_abduction(t, minute, clock, now):
+    winter_road(t)
+    y = max(6, 22-max(0, t-3500)//210)
+    if 2700 < t < 7500:
+        for i in range(7):
+            box("green_dim", 36+i*4, 10, 2, 25)
+    if t < 7500:
+        decker(min(36, t//45-24), y, min(t, 2700))
+    x = min(48, t//42-12) + max(0, t-7500)//30
+    disc("cyan", x, 7, 6)
+    box("grey_text", x-17, 6, 34, 5)
+    for i in range(7):
+        box(LIGHTS[(i+t//150)%4], x-14+i*4, 9, 2, 2)
+    caption("Beam me up" if t < 6000 else "Fare evasion")
+
+
+XMAS_SCENES = (scene_tree, scene_sleigh, scene_logo, scene_plaza, scene_speed,
+               scene_cliff, scene_rail, scene_rescue, scene_miracle, scene_clifton,
+               scene_sprouts, scene_gravy, scene_flight, scene_disruption)
+XMAS_RARE = (scene_timebus, scene_abduction)
+
+
+def next_scene(slot):
+    # Shuffle without repeats, but keep the timetable every fourth scene.
+    import random
+    if slot % 4 == 0:
+        return scene_countdown
+    if random.getrandbits(12) < 2:
+        return XMAS_RARE[random.getrandbits(1)]
+    if not xmas.get("films"):
+        xmas["films"] = list(XMAS_SCENES)
+    films = xmas["films"]
+    return films.pop(random.getrandbits(16) % len(films))
+
+
+def make_preview(now):
+    """Build a 90-slot rehearsal. Leave the real reminder queue untouched."""
+    dinner = sheet_dinner()
+    if dinner is None:
+        dinner = 15*60 + 20
+    jobs = xmas["jobs"]
+    before = [j for j in jobs if j[0] < dinner]
+    after = [j for j in jobs if j[0] >= dinner]
+    start = max(0, min(8*60, dinner-60, before[0][0] if before else dinner))
+    end = min(1439, max(dinner+120, after[-1][0] if after else dinner))
+    plan = []
+    films = XMAS_SCENES + XMAS_RARE
+
+    def section(rows, count, first, last, film):
+        # Space reminders through the run, filling gaps with films and clocks.
+        # Sample unusually busy sheets so every film still gets a turn.
+        n = min(len(rows), count//2)
+        marks = {}
+        for i in range(n):
+            marks[(i+1)*count//(n+1)] = rows[i*(len(rows)-1)//max(1, n-1)]
+        anchor = -1
+        seconds = first
+        gap = 0 if not plan else 1
+        for slot in range(count):
+            if slot in marks:
+                job = marks[slot]
+                seconds = job[0]*60
+                anchor = slot
+                plan.append((seconds, job))
+            else:
+                ahead = slot+1
+                while ahead < count and ahead not in marks:
+                    ahead += 1
+                target = marks[ahead][0]*60 if ahead < count else last
+                at = seconds + (target-seconds)*(slot-anchor)//(ahead-anchor)
+                if gap % 2 == 0:
+                    scene = scene_countdown
+                else:
+                    scene = films[film % len(films)]
+                    film += 1
+                gap += 1
+                plan.append((at, scene))
+        return film
+
+    meal = dinner*60
+    film = section(before, 72, start*60, max(0, meal-60), 0)
+    plan.extend(((max(0, meal-60), scene_countdown), (max(0, meal-10), scene_countdown),
+                 (meal, scene_arrival), (meal, scene_countdown)))
+    section(after, 14, meal, end*60, film)
+    return {"start": now, "dinner": dinner, "plan": plan, "slot": -1}
+
+
+def draw_preview(now):
+    preview = xmas["preview"]
+    elapsed = time.ticks_diff(now, preview["start"])
+    slot, t = divmod(elapsed, XMAS_SCENE_MS)
+    plan = preview["plan"]
+    at, scene = plan[slot]
+    if isinstance(scene, tuple):
+        if preview["slot"] != slot:
+            preview["job"] = {"job": scene}
+            preview["slot"] = slot
+        draw_job(preview["job"], t, XMAS_SCENE_MS)
+        return
+    # Let the last ten seconds run in real time.
+    if slot+1 < len(plan):
+        at += (plan[slot+1][0]-at)*t//XMAS_SCENE_MS
+    xmas["second"] = at % 60
+    g.set_pen(pens["black"])
+    g.clear()
+    scene(t, at//60, hhmm(at//60), now)
+    i75.update()
 
 
 def draw_xmas(board, age_s, now):
-    """The festive scenes, taking turns."""
-    minute, clock = server_clock(board, age_s) if board else (None, None)
+    if xmas["preview"]:
+        draw_preview(now)
+        return
+    seconds = server_seconds(board, age_s) if board else None
+    minute = seconds//60 if seconds is not None else None
+    clock = hhmm(minute) if minute is not None else None
+    xmas["second"] = seconds%60 if seconds is not None else 0
     g.set_pen(pens["black"])
     g.clear()
-    i = (now // XMAS_SCENE_MS) % len(XMAS_SCENES)
-    XMAS_SCENES[i](now % XMAS_SCENE_MS, minute, clock, now)
+    slot = now // XMAS_SCENE_MS
+    if xmas.get("slot") != slot:
+        xmas["slot"] = slot
+        xmas["scene"] = next_scene(slot)
+    scene = xmas["scene"]
+    dinner = dinner_minute()
+    if seconds is not None and dinner is not None:
+        left = dinner*60 - seconds
+        if 0 < left <= 60 or (0 < left <= 3600 and slot%2 == 0):
+            scene = scene_countdown
+    if xmas["arrival"] is not None:
+        scene_arrival(time.ticks_diff(now, xmas["arrival"]), minute, clock, now)
+    else:
+        scene(now % XMAS_SCENE_MS, minute, clock, now)
     i75.update()
 
 
@@ -1463,18 +1923,19 @@ def twinkle_border(t):
         i += 1
 
 
-def draw_job(job, t):
+def draw_job(job, t, duration=XMAS_JOB_MS):
     """A job from the timeline: its time and who, big, then the details in pages."""
     j = job["job"]
     g.set_pen(pens["black"])
     g.clear()
-    if t < XMAS_JOB_INTRO_MS:
+    intro = min(XMAS_JOB_INTRO_MS, duration//5)
+    if t < intro:
         g.set_font("bitmap8")
         when = "%02d:%02d" % (j[0] // 60, j[0] % 60)
         flash = (t // 400) % 2 == 0
         g.set_pen(pens["gold"] if flash else pens["red"])
         g.text(when, (W - text_width(when)) // 2, 5, -1, 1)
-        who = fit(j[3] or "Time for", W - 4)
+        who = fit(j[3], W - 4) if j[3] else job_label(j, W - 4)
         g.set_pen(pens["green"])
         g.text(who, (W - text_width(who)) // 2, 17, -1, 1)
         g.set_font("bitmap6")
@@ -1487,14 +1948,18 @@ def draw_job(job, t):
     if "pages" not in job:
         who = j[3] + (" + " + j[4] if j[4] else "")
         job["pages"] = make_pages((who + ": " if who else "") + j[2])
-    rt = t - XMAS_JOB_INTRO_MS
-    paged(job["pages"], rt, XMAS_JOB_MS - XMAS_JOB_INTRO_MS - 1500, 1, 11, "white", True)
+    rt = t - intro
+    total = duration - intro - 1500
+    if duration < XMAS_JOB_MS:
+        total = max(duration-intro, len(job["pages"])*PAGE_MIN_MS)
+        rt = rt*total//(duration-intro)
+    paged(job["pages"], rt, total, 1, 11, "white", True)
     g.set_font("bitmap6")
     g.set_pen(pens["red"] if (t // 600) % 2 else pens["green"])
     g.rectangle(0, 0, W, 9)
     g.set_pen(pens["black"])
-    g.text(fit("%02d:%02d %s" % (j[0] // 60, j[0] % 60, j[1]), W - 4), 2, 2, -1, 1)
-    left = max(0, W - W * t // XMAS_JOB_MS)
+    g.text(fit(job_line(j), W - 4), 2, 2, -1, 1)
+    left = max(0, W - W * t // duration)
     g.set_pen(pen(255, 190, 0, 0.35))
     g.line(0, H - 1, W - 1, H - 1)
     if left:
@@ -1706,17 +2171,26 @@ def main():
 
         # Christmas Day: read the timeline now and then, and queue jobs as they come due
         christmas = christmas_on(board, age_s, now)
-        if christmas:
+        if christmas and not xmas["preview"]:
             if time.ticks_diff(now, xmas["next_sheet"]) >= 0:
                 read_sheet()
                 xmas["next_sheet"] = time.ticks_add(time.ticks_ms(), XMAS_SHEET_SECONDS * 1000)
                 now = time.ticks_ms()
             if minute is not None and night_since is None:
                 queue_due_jobs(minute)
+                dinner = dinner_minute()
+                if (dinner is not None and dinner <= minute < dinner + 2
+                        and not xmas["arrived"] and not xmas["job"] and not note):
+                    xmas["arrival"] = now
+                    xmas["arrived"] = True
 
         # what to show, most important first
-        if note and time.ticks_diff(now, note[2]) < MESSAGE_SECONDS * 1000:
+        note_ms = 5000 if note and note[0] == "15 min preview" else MESSAGE_SECONDS * 1000
+        if note and time.ticks_diff(now, note[2]) < note_ms:
             draw_note(note, now)                               # messages even wake it up
+        elif xmas["preview"]:
+            note = None
+            draw_xmas(board, age_s, now)
         elif night_since is not None:
             note = None
             t = time.ticks_diff(now, night_since)
