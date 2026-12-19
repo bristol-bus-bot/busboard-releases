@@ -36,7 +36,7 @@ except ImportError:
 import logo
 
 # ---------------------------------------------------------------- settings
-VERSION = 3            # a plain counter: each release is one more than the last
+VERSION = 4            # a plain counter: each release is one more than the last
 BOARD_ID = binascii.hexlify(machine.unique_id()).decode()
 
 DEFAULTS = {"WIFI_SSID": None, "WIFI_PASSWORD": None, "STOP_CODE": None,
@@ -1104,6 +1104,50 @@ def parse_timeline(text):
     return jobs[:80]
 
 
+class _SheetRedirect(OSError):
+    pass
+
+
+def _sheet_header(line, headers):
+    # Interrupt MicroPython requests before it follows Location with the old
+    # Host header. Its OSError handler closes the socket before re-raising.
+    if line[:9].lower() == b"location:":
+        raise _SheetRedirect(line[9:].strip().decode())
+
+
+def _sheet_request(url):
+    headers = {"User-Agent": "busboard/1.0"}
+    try:
+        return requests.get(url, headers=headers, parse_headers=_sheet_header)
+    except TypeError as e:
+        # Some clients return the redirect directly without a header hook.
+        if "parse_headers" not in str(e):
+            raise
+        return requests.get(url, headers=headers)
+
+
+def get_sheet(url):
+    gc.collect()
+    for hop in range(6):  # initial request and at most five redirects
+        try:
+            r = _sheet_request(url)
+        except _SheetRedirect as redirect:
+            target = redirect.args[0]
+        else:
+            try:
+                if r.status_code == 200:
+                    return r.text
+                if r.status_code not in (301, 302, 303, 307, 308):
+                    raise OSError("HTTP " + str(r.status_code))
+                target = r.headers.get("Location") or r.headers.get("location")
+            finally:
+                r.close()
+        if not target or not target.startswith("https://"):
+            raise OSError("Invalid sheet redirect")
+        url = target
+    raise OSError("Too many sheet redirects")
+
+
 def read_sheet():
     """Fetch the timeline and keep its jobs. Returns a short note of how it went."""
     if not xmas["url"]:
@@ -1111,7 +1155,7 @@ def read_sheet():
         return xmas["error"]
     try:
         wifi_connect()
-        body = get_url(xmas["url"])
+        body = get_sheet(xmas["url"])
         if body.lstrip()[:1] == "<":
             raise OSError("that link is a web page. Use File > Share > Publish to web, as CSV")
         jobs = parse_timeline(body)
