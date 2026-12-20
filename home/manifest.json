@@ -1,11 +1,11 @@
 {
- "version": 5,
+ "version": 6,
  "min_version": 0,
  "files": [
   {
    "name": "busboard.py",
-   "size": 80272,
-   "sha256": "4c3c9aa21172801f7d12c06186378acae93ca8e1226e8c1bbb021be4103d31be"
+   "size": 85664,
+   "sha256": "24c824de354e9a6ad7d5c0287fa5c5323ac3b93184efdee6ecf9e40a26dfb600"
   },
   {
    "name": "logo.py",

@@ -36,7 +36,7 @@ except ImportError:
 import logo
 
 # ---------------------------------------------------------------- settings
-VERSION = 5            # a plain counter: each release is one more than the last
+VERSION = 6            # a plain counter: each release is one more than the last
 BOARD_ID = binascii.hexlify(machine.unique_id()).decode()
 
 DEFAULTS = {"WIFI_SSID": None, "WIFI_PASSWORD": None, "STOP_CODE": None,
@@ -1406,8 +1406,21 @@ def tree(cx, top, t):
 
 
 def scene_tree(t, minute, clock, now):
-    tree(15, 9, t)
+    # Paint the far bus, tree and near bus in depth order.
     ground(40)
+    dx = int(14*math.cos(t/1300))
+    dy = int(5*math.sin(t/1300))
+    far = -1 if math.sin(t/1300) > 0 else 1
+    for side in (far, -far):
+        x, y = 15 + dx*side, 31 + dy*side
+        box("red" if side == 1 else "blue", x-5, y-3, 11, 6)
+        for offset in (-4, -1, 2):
+            box("gold", x+offset, y-2, 2, 1)
+            box("cyan", x+offset, y, 2, 1)
+        for offset in (-3, 3):
+            box("grey_text", x+offset, y+2, 2, 2)
+        if side == far:
+            tree(15, 9, t)
     snow(t)
     g.set_font("bitmap8")
     g.set_pen(pens["red"])
@@ -1469,34 +1482,115 @@ def job_line(j):
     return when + job_label(j, W - 4 - text_width(when))
 
 
+# Seven-segment clock: top, upper right, lower right, bottom, lower left,
+# upper left, middle. Fixed-width digits keep the clock still as it ticks.
+DIGITS = ("abcdef", "bc", "abged", "abgcd", "fgbc", "afgcd", "afgecd", "abc", "abcdefg", "abcdfg")
+
+
+def dinner_clock(left):
+    x = 9
+    for c in "%02d:%02d:%02d" % (left//3600, left//60%60, left%60):
+        if c == ":":
+            box("gold", x, 10, 2, 2)
+            box("gold", x, 15, 2, 2)
+            x += 5
+        else:
+            lit = DIGITS[int(c)]
+            for segment, y in (("a", 7), ("g", 12), ("d", 17)):
+                if segment in lit:
+                    box("gold", x+1, y, 7, 2)
+            for segment, dx, y in (("f", 0, 8), ("b", 7, 8), ("e", 0, 13), ("c", 7, 13)):
+                if segment in lit:
+                    box("gold", x+dx, y, 2, 5)
+            x += 12
+
+
 def dinner_route(left, now):
     """A miniature bus approaches a steaming plate from 8am onwards."""
     span = max(1, (dinner_minute() - 480) * 60)
-    x = 71 - min(71, left * 71 // span)
-    box("grey", 0, 29, W, 1)
-    box("red", x, 21, 13, 7)
-    for dx in (1, 4, 7, 10):
+    x = 62 - min(62, left * 62 // span)
+    box("snow", x+1, 20, 19, 1)
+    box("red", x, 21, 21, 8)
+    for dx in (1, 4, 7, 10, 13, 16):
         box("gold", x+dx, 22, 2, 2)
-        box("cyan", x+dx, 25, 2, 1)
-    for dx in (2, 9):
-        box("white", x+dx, 28, 2, 2)
-    disc("tan", 90, 27, 3)
-    box("white", 85, 28, 11, 2)
-    for dx in (88, 92):
-        box("snow", dx, 20 + (now//340 + dx//2)%3, 1, 2)
+        box("cyan", x+dx, 26, 2, 2)
+    box("black", x+13, 25, 8, 1)
+    box("gold", x+14, 25, 4, 1)
+    box("white", x+19, 28, 2, 1)
+    for dx in (3, 14):
+        box("black", x+dx, 28, 3, 2)
+        box("white", x+dx+1, 29, 1, 1)
+    for i in range(1, x, 4):
+        box("green", i, 30, 2, 1)
+    box("white", 84, 28, 12, 1)
+    box("snow", 86, 29, 8, 1)
+    box("brown", 86, 26, 8, 2)
+    box("tan", 87, 25, 6, 2)
+    box("gold", 88, 25, 3, 1)
+    box("green", 84, 27, 2, 1)
+    box("red", 94, 27, 2, 1)
+    for i in range(3):
+        y = 23 - (now//250+i)%3
+        box("grey_text", 87+i*3, y, 1, 2)
+        box("white", 88+i*3, y-1, 1, 1)
+
+
+def timed_header(when, label):
+    g.set_font("bitmap6")
+    g.set_pen(pens["amber"])
+    g.text(when, 1, 0, -1, 1)
+    g.set_pen(pens["cyan"])
+    g.text(fit(label, W-39), 38, 0, -1, 1)
+    box("grey", 0, 8, W, 1)
+
+
+def bus_stop(x, y):
+    box("white", x, y+5, 1, 12)
+    box("red", x-4, y, 9, 6)
+    box("white", x-3, y+2, 7, 2)
 
 
 def scene_arrival(t, minute, clock, now):
-    caption("NOW ARRIVING", 1, "gold")
+    timed_header(hhmm(dinner_minute()), "Platform 1")
     caption("Christmas dinner", 11, "white")
-    for i in range(26):
-        box(LIGHTS[i%4], (i*37 + t//120)%W, 20+(t//70+i*13)%19, 2, 2)
-    decker(min(36, t//65-24), 23, min(t, 3900))
-    caption("Platform 1" if t < 5500 else "Take your seats!", 40, "green")
+    for i in range(14):
+        box(LIGHTS[i%4], (i*23+t//170)%W, 20+(t//70+i*11)%16, 1, 2)
+    bus_stop(77, 19)
+    decker(int(66*ease(t/4700))-24, 22, min(4700, t))
+    box("grey", 0, 36, W, 1)
+    if t >= 4700:
+        disc("brown", 89, 31, 4)
+        box("white", 86, 28, 7, 2)
+        box("red", 88, 26, 2, 2)
+        for i in range(3):
+            step = (t-4700-i*850)//150
+            if 0 <= step < 19:
+                box("skin", 65+step, 29, 2, 2)
+                box(LIGHTS[i], 65+step, 31, 2, 3)
+                box("white", 65+step+step%2, 34, 1, 2)
+        caption("Take your seats!", 39, "green")
+    else:
+        caption("Now arriving", 39, "gold")
+
+
+def food_coma(t):
+    g.set_font("bitmap8")
+    g.set_pen(pens["gold"])
+    g.text("Food coma", 1, 2, -1, 1)
+    g.set_font("bitmap6")
+    g.set_pen(pens["white"])
+    g.text("Service", 1, 13, -1, 1)
+    g.text("suspended", 1, 21, -1, 1)
+    decker(61, 14 + int(math.sin(t/550) > .15), 0)
+    for i in range(3):
+        p = (t//200+4*i)%12
+        g.set_pen(pens[("grey_text", "cyan", "snow")[p//4]])
+        g.text("z", 76+p, 9-p*9//11, -1, 1)
 
 
 def scene_countdown(t, minute, clock, now):
     """Dinner countdown and the next two jobs."""
+    box("grey", 0, 30, W, 1)
     dinner = dinner_minute()
     if dinner is not None and minute is not None and minute < dinner:
         left = (dinner-minute)*60 - xmas.get("second", 0)
@@ -1506,17 +1600,14 @@ def scene_countdown(t, minute, clock, now):
         elif left <= 3600:
             heading = "Final approach"
         caption(heading, 0, "red" if left <= 600 else "green")
-        caption("%02d:%02d:%02d" % (left//3600, left//60%60, left%60), 10, "gold")
+        dinner_clock(left)
         dinner_route(left, now)
     elif dinner is not None and minute is not None and minute < dinner + 90:
-        caption("Service suspended", 0, "red")
-        caption("Food coma", 10, "gold")
-        caption("until teatime", 20, "white")
+        food_coma(t)
     else:
         caption("Merry Christmas!", 3, "green")
         if clock:
             caption(clock, 15, "white")
-    box("grey", 0, 30, W, 1)
     g.set_font("bitmap6")
     upcoming = next_jobs(minute, 2)
     if upcoming:
@@ -1588,13 +1679,21 @@ def scene_plaza(t, minute, clock, now):
         for floor in range(6):
             if t > floor * 400 + i * 150:
                 box("gold", x+2, 32 - floor*3, 6, 1)
-    # A very small rooftop firework.
-    r = t // 90 % 15
+    box("black", 68, 9, 6, 27)
+    box("cyan", 69, 10 + min(21, t//260), 4, 4)
     if t > 2400:
-        for i in range(8):
-            box(LIGHTS[i % 4], 71 + int(r*math.cos(i*.785)),
-                6 + int(r*math.sin(i*.785)) + r*r//24, 2, 2)
+        for k in range(3):
+            r = (t//75 + 6*k)%19
+            if r < 15:
+                for i in range(10):
+                    box(LIGHTS[(k+i%2)%4], 43+k*20 + int(r*math.cos(i*.628)),
+                        7 + int(r*math.sin(i*.628)) + r*r//24, 2, 2)
     decker(min(31, t // 85 - 24), 22, min(t, 4675))
+    if t > 4100:
+        x = min(3, (t-4100)//65-24)
+        decker(x, 22, min(t, 5855), "blue")
+        box("white", x, 27, 15, 2)
+        box("cyan" if t//360%2 else "blue", x+9, 20, 6, 2)
     caption("X1  Nakatomi Plaza" if t < 6200 else "Lift out of order")
 
 
@@ -1623,6 +1722,16 @@ def scene_timebus(t, minute, clock, now):
             box("gold", x, 36-h//2, 2, h//2+1)
         caption("Next bus", 5, "white")
         caption("1985", 15, "cyan")
+    if 5150 <= t < 6200:
+        for i in range(7):
+            x, y = 77, 27
+            g.set_pen(pens["cyan" if i%2 else "blue"])
+            for k in range(5):
+                dx = int(6*math.cos(i*.90)) + (t//120+k*7+i)%5-2
+                dy = int(5*math.sin(i*.90)) + (t//120+k*3+i)%5-2
+                y2 = min(37, y+dy)
+                g.line(x, y, x+dx, y2)
+                x, y = x+dx, y2
     caption("Time diversion")
 
 
@@ -1661,19 +1770,23 @@ def scene_rail(t, minute, clock, now):
 def scene_rescue(t, minute, clock, now):
     winter_road(t)
     sprite(SLEIGH, 6, 26)
-    if t > 3100:
-        box("black", 9, 26, 6, 5)
-        if t < 5200:
-            sprite(SLEIGH[:5], 9 + (t-3100)//80, 27)
+    box("black", 9, 26, 6, 5)
     for i in range(3):
         disc("grey", 8+i*3, 23-(t//180+5*i)%14, 1+i)
-    x = min(33, t//55-24) + max(0, t-6800)//40
-    if t < 5500:
-        box("white", 51, 25, 1, 11)
-        box("red", 48, 21, 7, 5)
-        box("white", 49, 23, 5, 1)
-    decker(x, 22, min(t, 3135)+max(0, t-6800))
-    if t >= 5200:
+    bus_stop(79, 19)
+    x = min(39, (t-2100)//55-24) + max(0, t-7200)//40
+    decker(x, 22, min(t, 5565)+max(0, t-7200))
+    if t < 6600:
+        sx = min(66, 22+t//45) - max(0, t-5600)//90
+        watch = 2100<t<5500 and t//850%2
+        sprite(SLEIGH[:5], sx-5, 23 + int(watch))
+        box("red", sx-1, 28, 6, 6)
+        box("white", sx-1, 32, 6, 1)
+        box("red", sx-4, 29, 4, 2)
+        box("gold", sx-5, 27 if watch else 30, 2, 2)
+        for dx in (-1, 3):
+            box("grey_text", sx+dx, 34, 2, 2)
+    else:
         sprite(SLEIGH[:5], x+12, 23)
     caption("Sleigh failure" if t < 4000 else "N25  North Pole")
     caption("BUS STOP" if t < 4000 else "Last one tonight", 4, "white")
@@ -1697,16 +1810,23 @@ def scene_clifton(t, minute, clock, now):
     for i in (-1, 1):
         box("tree", 48+i*4-3, y-15, 7, 3)
         disc("red", 48+i*2, y-13, 2)
+    bx = t//80 - 12
+    by = 7 + int(3*math.sin(t/650))
+    disc("red", bx, by, 5)
+    box("gold", bx-1, by-5, 3, 11)
+    box("tan", bx-1, by+7, 3, 2)
     for x in range(0, W, 3):
         top = 18 - (x-48)**2//64 if 17 <= x <= 79 else 21-min(x,95-x)
         box("grey", x, top, 1, 31-top)
-        box("gold", x, top, 2, 1)
+        box("white" if (x+t//230)%7 == 0 else "gold", x, top, 2, 1)
     for x in (14, 76):
         box("tan", x, 4, 6, 34)
         box("snow", x-1, 3, 8, 2)
         box("black", x+2, 9, 2, 19)
     box("white", 0, 31, W, 1)
     box("black", 20, 32, 56, 7)
+    for i in range(14):
+        box("amber_dim" if i%4 == 0 else "blue", 20+i*4, 33+(i*7+t//260)%5, 3, 1)
     decker(t//84-24, 17, t)
     box("black", 0, 38, W, 10)
     caption("Clifton" if t < 4200 else "Pudding rising")
@@ -1724,7 +1844,11 @@ def scene_sprouts(t, minute, clock, now):
             box("white", cx+dx, cy-3, 2, 4)
             box("black", cx+dx+1, cy-2, 1, 2)
         box("black", cx+2, cy+3, 3, 1)
-    decker(65+x, 21+t//110%2, t)
+        g.set_pen(pens["black"])
+        g.line(cx, cy-5, cx+3, cy-3)
+        g.line(cx+4, cy-3, cx+7, cy-5)
+    dash = max(0, t-6500)//100
+    decker(65+x+dash*dash//27, 21+t//110%2, t)
     caption("Sprouts in pursuit")
 
 
@@ -1760,14 +1884,14 @@ def scene_flight(t, minute, clock, now):
 
 
 def scene_disruption(t, minute, clock, now):
-    caption("SERVICE UPDATE", 2, "amber")
-    box("grey", 2, 11, 92, 1)
-    a, b, c = (("X1  North Pole", "Cancelled", "Reindeer strike"),
-               ("M1  Cribbs", "Diverted via", "Bethlehem"),
-               ("Severe delays", "Excessive", "merriment"))[(t//3400)%3]
-    caption(a, 15, "white")
-    caption(b, 26, "red")
-    caption(c, 36)
+    route, delay, a, b, c = (("X1", 0, "North Pole", "Cancelled", "Reindeer strike"),
+                              ("M1", 0, "Cribbs", "Diverted via", "Bethlehem"),
+                              ("N25", 1500, "Severe delays", "Excessive", "merriment"))[t//3400%3]
+    post_header({"line": route, "delay": delay})
+    caption(a, 13, "white")
+    caption(b, 24, "red")
+    caption(c, 35)
+    box("cyan", 0, 47, W - t%3400*W//3400, 1)
 
 
 def scene_abduction(t, minute, clock, now):
@@ -1923,6 +2047,35 @@ def twinkle_border(t):
         i += 1
 
 
+def cooking_pages(j):
+    """Keep the sheet wording. A short dish name before a colon gets its own line."""
+    task = j[2]
+    g.set_font("bitmap8")
+    title = job_label(j, W-2)
+    if title.endswith(" with"):
+        title = title[:-5]
+    parts = task.split(":", 1)
+    if len(parts) == 2 and parts[0] == title and parts[1].strip():
+        task = parts[1].strip()
+    people = " + ".join([name for name in j[3:5] if name])
+    g.set_font("bitmap6")
+    lines = []
+    if people:
+        lines.extend(wrap_lines(people, W-2))
+    first = task.split(". ", 1)
+    if len(first) == 2 and any(c.isdigit() for c in first[0]) and text_width(first[0]+".") <= W-2:
+        lines.append(first[0]+".")
+        task = first[1]
+    for line in wrap_lines(task, W-2):
+        # A long unbroken word must not disappear off the edge of the panel.
+        while text_width(line) > W-2:
+            chunk = fit(line, W-2)
+            lines.append(chunk)
+            line = line[len(chunk):]
+        lines.append(line)
+    return title, [lines[i:i+4] for i in range(0, len(lines), 4)]
+
+
 def draw_job(job, t, duration=XMAS_JOB_MS):
     """A job from the timeline: its time and who, big, then the details in pages."""
     j = job["job"]
@@ -1945,20 +2098,18 @@ def draw_job(job, t, duration=XMAS_JOB_MS):
         twinkle_border(t)
         i75.update()
         return
+    timed_header(hhmm(j[0]), j[1])
     if "pages" not in job:
-        who = j[3] + (" + " + j[4] if j[4] else "")
-        job["pages"] = make_pages((who + ": " if who else "") + j[2])
-    rt = t - intro
-    total = duration - intro - 1500
-    if duration < XMAS_JOB_MS:
-        total = max(duration-intro, len(job["pages"])*PAGE_MIN_MS)
-        rt = rt*total//(duration-intro)
-    paged(job["pages"], rt, total, 1, 11, "white", True)
-    g.set_font("bitmap6")
-    g.set_pen(pens["red"] if (t // 600) % 2 else pens["green"])
-    g.rectangle(0, 0, W, 9)
-    g.set_pen(pens["black"])
-    g.text(fit(job_line(j), W - 4), 2, 2, -1, 1)
+        job["title"], job["pages"] = cooking_pages(j)
+    g.set_font("bitmap8")
+    g.set_pen(pens["white"])
+    g.text(job["title"], (W-text_width(job["title"]))//2, 9, -1, 1)
+    pages = job["pages"]
+    page = min(len(pages)-1, (t-intro)*len(pages)//(duration-intro))
+    lines = pages[page]
+    for i, line in enumerate(lines):
+        colour = "gold" if any(c.isdigit() for c in line) else "green" if i == len(lines)-1 else "white"
+        caption(line, 18+i*7 if len(lines) == 4 else 20+i*9, colour)
     left = max(0, W - W * t // duration)
     g.set_pen(pen(255, 190, 0, 0.35))
     g.line(0, H - 1, W - 1, H - 1)
